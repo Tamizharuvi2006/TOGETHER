@@ -1,0 +1,5 @@
+# Copy this file to local.properties and set your Android SDK directory.
+sdk.dir=D:/tools/android
+
+# Google Cloud Console key for YouTube Data API v3 (not a Firebase key).
+YOUTUBE_API_KEY=YOUR_API_KEY_HERE
