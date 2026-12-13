@@ -20,8 +20,10 @@ import com.together.music.playback.PlaybackSynchronizer
 import com.together.music.playback.decodeSavedQueue
 import com.together.music.playback.decodeSavedTrack
 import com.together.music.playback.encodeTrackJson
+import com.together.music.update.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import java.io.File
 import java.util.UUID
 
 enum class RepeatMode { OFF, ALL, ONE }
@@ -143,11 +145,14 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     )
     val state = mutable.asStateFlow()
     val playback: StateFlow<PlaybackSnapshot> = PlaybackEngine.snapshot
+    private val appUpdateMutable = MutableStateFlow(AppUpdateState())
+    val appUpdate = appUpdateMutable.asStateFlow()
 
     private var searchJob: Job? = null
     private var trendingJob: Job? = null
     private var mixJob: Job? = null
     private var radioJob: Job? = null
+    private var updateJob: Job? = null
     private val mixCache = LinkedHashMap<String, Pair<Long, List<MusicTrack>>>()
     private var currentSyncState = PlaybackState()
     private var lastLocalCommandId: String? = null
@@ -189,6 +194,10 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             yield()
             PlaybackEngine.init(app)
+        }
+        viewModelScope.launch {
+            delay(1400L)
+            checkForAppUpdate(manual = false)
         }
 
         viewModelScope.launch {
@@ -1207,5 +1216,148 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         val snap = state.value
         PlaybackEngine.syncQueueState(snap.queue, snap.history, snap.repeatMode == RepeatMode.ONE)
         PlaybackEngine.updateQueueAvailability(hasNext = snap.hasNextTrack, hasPrevious = snap.history.isNotEmpty())
+    }
+
+    fun checkForAppUpdate(manual: Boolean = true) {
+        val current = appUpdateMutable.value
+        if (current.phase == UpdatePhase.DOWNLOADING) return
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            if (manual) {
+                appUpdateMutable.update {
+                    it.copy(phase = UpdatePhase.CHECKING, error = null, dismissed = false)
+                }
+            }
+            try {
+                val release = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME)
+                if (release != null) {
+                    appUpdateMutable.update {
+                        it.copy(
+                            phase = UpdatePhase.AVAILABLE,
+                            availableRelease = release,
+                            error = null,
+                            dismissed = false
+                        )
+                    }
+                } else {
+                    appUpdateMutable.update {
+                        it.copy(
+                            phase = if (manual) UpdatePhase.UP_TO_DATE else UpdatePhase.IDLE,
+                            availableRelease = null,
+                            error = null
+                        )
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                appUpdateMutable.update {
+                    if (manual) {
+                        it.copy(
+                            phase = UpdatePhase.ERROR,
+                            error = e.message ?: "Could not check for updates."
+                        )
+                    } else {
+                        it.copy(phase = UpdatePhase.IDLE)
+                    }
+                }
+            }
+        }
+    }
+
+    fun startAppUpdate(context: Context) {
+        val release = appUpdateMutable.value.availableRelease ?: return
+        if (appUpdateMutable.value.phase == UpdatePhase.DOWNLOADING) return
+        val appCtx = context.applicationContext
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            appUpdateMutable.update {
+                it.copy(
+                    phase = UpdatePhase.DOWNLOADING,
+                    progressPercent = 0,
+                    downloadedBytes = 0L,
+                    totalBytes = release.apkSizeBytes,
+                    error = null,
+                    dismissed = false
+                )
+            }
+            try {
+                val apkFile = AppUpdater.downloadUpdateApk(appCtx, release) { downloaded, total, percent ->
+                    appUpdateMutable.update {
+                        it.copy(
+                            downloadedBytes = downloaded,
+                            totalBytes = total,
+                            progressPercent = percent
+                        )
+                    }
+                }
+                installDownloadedUpdate(appCtx, apkFile)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                appUpdateMutable.update {
+                    it.copy(
+                        phase = UpdatePhase.ERROR,
+                        error = e.message ?: "Failed to download update."
+                    )
+                }
+            }
+        }
+    }
+
+    fun installPendingUpdate(context: Context) {
+        val path = appUpdateMutable.value.downloadedFilePath
+        val file = path?.let(::File)
+        if (file != null && AppUpdater.isValidApkFile(file)) {
+            installDownloadedUpdate(context.applicationContext, file)
+        } else {
+            startAppUpdate(context)
+        }
+    }
+
+    fun onAppResumedForUpdate(context: Context) {
+        val snap = appUpdateMutable.value
+        if (snap.phase == UpdatePhase.NEEDS_INSTALL_PERMISSION && AppUpdater.canRequestPackageInstalls(context)) {
+            installPendingUpdate(context)
+        }
+    }
+
+    fun dismissUpdatePrompt() {
+        appUpdateMutable.update { it.copy(dismissed = true) }
+    }
+
+    private fun installDownloadedUpdate(context: Context, apkFile: File) {
+        when (AppUpdater.launchApkInstaller(context, apkFile)) {
+            InstallLaunchResult.LAUNCHED -> {
+                appUpdateMutable.update {
+                    it.copy(
+                        phase = UpdatePhase.READY_TO_INSTALL,
+                        downloadedFilePath = apkFile.absolutePath,
+                        progressPercent = 100,
+                        error = null
+                    )
+                }
+            }
+            InstallLaunchResult.NEEDS_PERMISSION -> {
+                appUpdateMutable.update {
+                    it.copy(
+                        phase = UpdatePhase.NEEDS_INSTALL_PERMISSION,
+                        downloadedFilePath = apkFile.absolutePath,
+                        progressPercent = 100,
+                        error = null,
+                        dismissed = false
+                    )
+                }
+            }
+            InstallLaunchResult.INVALID_APK -> {
+                appUpdateMutable.update {
+                    it.copy(
+                        phase = UpdatePhase.ERROR,
+                        downloadedFilePath = null,
+                        error = "Downloaded update file was incomplete. Try again."
+                    )
+                }
+            }
+        }
     }
 }

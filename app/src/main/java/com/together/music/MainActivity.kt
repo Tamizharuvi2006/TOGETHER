@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.media.audiofx.AudioEffect
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.graphics.drawable.BitmapDrawable
@@ -102,8 +103,10 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.together.music.data.*
 import com.together.music.playback.*
+import com.together.music.update.*
 import com.together.music.viewmodel.*
 import java.util.Calendar
+import java.util.Locale
 
 private val Lavender = Color(0xFFC8B6FF)
 private val Rose = Color(0xFFF1BAD6)
@@ -169,6 +172,7 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val playback by vm.playback.collectAsStateWithLifecycle()
+    val appUpdate by vm.appUpdate.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
     val activityContext = LocalContext.current
     var tab by remember { mutableStateOf("Home") }
@@ -183,6 +187,7 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
             if (event == Lifecycle.Event.ON_RESUME) {
                 PlaybackEngine.setLifecycleResumed(true)
                 PlaybackEngine.refreshHeadphoneStatus(activityContext)
+                vm.onAppResumedForUpdate(activityContext)
             } else if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
                 vm.persistPlaybackState()
                 PlaybackEngine.setLifecycleResumed(false)
@@ -429,9 +434,131 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                     state.saveTarget?.let { track -> SavePlaylistSheet(state, vm, track) }
                 }
             }
+            val availableRelease = appUpdate.availableRelease
+            if (availableRelease != null && !appUpdate.dismissed) {
+                AppUpdateDialog(
+                    updateState = appUpdate,
+                    release = availableRelease,
+                    onUpdate = { vm.startAppUpdate(activityContext) },
+                    onGrantPermission = { AppUpdater.launchInstallUnknownAppsSettings(activityContext) },
+                    onInstallNow = { vm.installPendingUpdate(activityContext) },
+                    onOpenBrowser = {
+                        runCatching {
+                            activityContext.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(availableRelease.apkUrl))
+                            )
+                        }
+                    },
+                    onDismiss = vm::dismissUpdatePrompt
+                )
+            }
         }
       }
     }
+}
+
+@Composable private fun AppUpdateDialog(
+    updateState: AppUpdateState,
+    release: AppReleaseInfo,
+    onUpdate: () -> Unit,
+    onGrantPermission: () -> Unit,
+    onInstallNow: () -> Unit,
+    onOpenBrowser: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val totalMb = (updateState.totalBytes.takeIf { it > 0L } ?: release.apkSizeBytes) / (1024.0 * 1024.0)
+    val downloadedMb = updateState.downloadedBytes / (1024.0 * 1024.0)
+    AlertDialog(
+        onDismissRequest = {
+            if (updateState.phase != UpdatePhase.DOWNLOADING) onDismiss()
+        },
+        containerColor = Color(0xFF171824),
+        titleContentColor = Color(0xFFF5F3FA),
+        textContentColor = Muted,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    when (updateState.phase) {
+                        UpdatePhase.DOWNLOADING -> "Downloading update"
+                        UpdatePhase.NEEDS_INSTALL_PERMISSION -> "Permission needed"
+                        UpdatePhase.READY_TO_INSTALL -> "Ready to install"
+                        UpdatePhase.ERROR -> "Update couldn't finish"
+                        else -> "Update available"
+                    },
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text("v${release.versionName}", color = Lavender, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                when (updateState.phase) {
+                    UpdatePhase.DOWNLOADING -> {
+                        LinearProgressIndicator(
+                            progress = { (updateState.progressPercent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
+                            color = Lavender,
+                            trackColor = Background.copy(alpha = .5f)
+                        )
+                        val sizeText = if (totalMb > 0.1) {
+                            String.format(Locale.US, "%.1f / %.1f MB · %d%%", downloadedMb, totalMb, updateState.progressPercent)
+                        } else {
+                            "${updateState.progressPercent}%"
+                        }
+                        Text(sizeText, color = Color(0xFFE7E2F7), fontSize = 13.sp)
+                    }
+                    UpdatePhase.NEEDS_INSTALL_PERMISSION -> {
+                        Text(
+                            "Allow TOGETHER to install updates on this phone once, then it will launch the installer automatically.",
+                            fontSize = 13.sp
+                        )
+                    }
+                    UpdatePhase.READY_TO_INSTALL -> {
+                        Text("TOGETHER v${release.versionName} is downloaded and ready to install.", fontSize = 13.sp)
+                    }
+                    UpdatePhase.ERROR -> {
+                        Text(updateState.error ?: "Could not download the update.", color = Rose, fontSize = 13.sp)
+                    }
+                    else -> {
+                        Text(
+                            if (release.notes.isNotBlank()) release.notes.take(260)
+                            else "A newer version of TOGETHER is ready to download and install.",
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when (updateState.phase) {
+                UpdatePhase.DOWNLOADING -> TextButton(onClick = onDismiss) { Text("Hide") }
+                UpdatePhase.NEEDS_INSTALL_PERMISSION -> Button(
+                    onClick = onGrantPermission,
+                    colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Background)
+                ) { Text("Allow & Install") }
+                UpdatePhase.READY_TO_INSTALL -> Button(
+                    onClick = onInstallNow,
+                    colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Background)
+                ) { Text("Install now") }
+                UpdatePhase.ERROR -> Button(
+                    onClick = onUpdate,
+                    colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Background)
+                ) { Text("Retry") }
+                else -> Button(
+                    onClick = onUpdate,
+                    colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Background)
+                ) { Text("Update") }
+            }
+        },
+        dismissButton = {
+            when (updateState.phase) {
+                UpdatePhase.DOWNLOADING -> Unit
+                UpdatePhase.ERROR -> TextButton(onClick = onOpenBrowser) { Text("Browser") }
+                else -> TextButton(onClick = onDismiss) { Text("Later") }
+            }
+        }
+    )
 }
 
 @Composable private fun TogetherStartupLoading() {
@@ -3352,13 +3479,80 @@ private fun Modifier.glass(radius: Int = 20): Modifier = clip(RoundedCornerShape
             }
         }
         Text("Playback uses audio-only streams with artwork and lyrics. Restores your last song and position on reopen.", color = Muted, fontSize = 14.sp)
+        val appUpdate by vm.appUpdate.collectAsStateWithLifecycle()
+        Column(
+            Modifier.fillMaxWidth().glass(16).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("App updates", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        when (appUpdate.phase) {
+                            UpdatePhase.CHECKING -> "Checking GitHub releases…"
+                            UpdatePhase.UP_TO_DATE -> "You're on the latest version (v${appUpdate.currentVersion})"
+                            UpdatePhase.AVAILABLE -> "Update available: v${appUpdate.availableRelease?.versionName.orEmpty()}"
+                            UpdatePhase.DOWNLOADING -> "Downloading update (${appUpdate.progressPercent}%)"
+                            UpdatePhase.NEEDS_INSTALL_PERMISSION -> "Allow installing updates on this phone"
+                            UpdatePhase.READY_TO_INSTALL -> "Update ready to install (v${appUpdate.availableRelease?.versionName.orEmpty()})"
+                            UpdatePhase.ERROR -> appUpdate.error ?: "Could not check for updates."
+                            UpdatePhase.IDLE -> "Current version: v${appUpdate.currentVersion}"
+                        },
+                        color = when (appUpdate.phase) {
+                            UpdatePhase.AVAILABLE, UpdatePhase.READY_TO_INSTALL -> Mint
+                            UpdatePhase.ERROR -> Rose
+                            else -> Muted
+                        },
+                        fontSize = 12.sp
+                    )
+                }
+            }
+            if (appUpdate.phase == UpdatePhase.DOWNLOADING) {
+                LinearProgressIndicator(
+                    progress = { (appUpdate.progressPercent / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                    color = Lavender,
+                    trackColor = Background.copy(alpha = .5f)
+                )
+            }
+            OutlinedButton(
+                onClick = {
+                    when (appUpdate.phase) {
+                        UpdatePhase.AVAILABLE -> vm.startAppUpdate(ctx)
+                        UpdatePhase.NEEDS_INSTALL_PERMISSION -> {
+                            AppUpdater.launchInstallUnknownAppsSettings(ctx)
+                        }
+                        UpdatePhase.READY_TO_INSTALL -> vm.installPendingUpdate(ctx)
+                        UpdatePhase.DOWNLOADING -> Unit
+                        else -> vm.checkForAppUpdate(manual = true)
+                    }
+                },
+                enabled = appUpdate.phase != UpdatePhase.CHECKING && appUpdate.phase != UpdatePhase.DOWNLOADING,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    when (appUpdate.phase) {
+                        UpdatePhase.CHECKING -> "Checking…"
+                        UpdatePhase.AVAILABLE -> "Update to v${appUpdate.availableRelease?.versionName.orEmpty()}"
+                        UpdatePhase.DOWNLOADING -> "Downloading ${appUpdate.progressPercent}%…"
+                        UpdatePhase.NEEDS_INSTALL_PERMISSION -> "Allow & Install"
+                        UpdatePhase.READY_TO_INSTALL -> "Install update"
+                        else -> "Check for updates"
+                    },
+                    color = Lavender,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
         state.connection.authUser?.let {
             OutlinedButton(onClick = vm::signOut, shape = RoundedCornerShape(14.dp)) {
                 Text("Log out")
             }
         }
         TextButton(onClick = { vm.clearPreferences(); nickname = "You"; saved = false }) { Text("Reset preferences") }
-        Text("Together · 0.1.0", color = Muted, fontSize = 12.sp)
+        Text("Together · ${BuildConfig.VERSION_NAME}", color = Muted, fontSize = 12.sp)
     }
 }
 
