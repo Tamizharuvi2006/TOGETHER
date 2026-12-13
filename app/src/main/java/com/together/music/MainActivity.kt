@@ -4636,6 +4636,8 @@ private fun ChannelSplitSheet(
     onDismiss: () -> Unit
 ) {
     val partnerName = state.connection.connectedUser?.nickname ?: "Partner"
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { vm.refreshAudioRouting() }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = Panel,
@@ -4661,6 +4663,41 @@ private fun ChannelSplitSheet(
                         fontSize = 12.sp
                     )
                 }
+            }
+
+            if (playback.systemMonoAudio) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Rose.copy(alpha = .14f))
+                        .border(.8.dp, Rose.copy(alpha = .4f), RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "Phone 'Mono audio' setting is ON — Android is merging Left and Right channels together.",
+                        color = Color(0xFFFFD8DF),
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                    OutlinedButton(
+                        onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } },
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Turn off Mono audio in Accessibility", color = Rose, fontSize = 12.sp)
+                    }
+                }
+            }
+
+            if (state.channelMode != AudioChannelMode.BOTH && state.dolbyEnabled) {
+                Text(
+                    "Spatial / Dolby crossfeed is paused during L/R split so only the selected earbud receives audio.",
+                    color = Mint.copy(alpha = .88f),
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
             }
 
             if (state.connection.paired && state.pairSession.myChannel != null && state.pairSession.partnerChannel != null) {

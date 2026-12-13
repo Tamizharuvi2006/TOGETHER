@@ -122,6 +122,8 @@ object AudioFxController {
     private var currentPreset: EqPreset = EqPreset.FLAT
     private var currentBands: List<Float> = EqPreset.FLAT.normalizedBands
     private var currentBass: Float = 0f
+    @Volatile
+    private var splitMonoBypass: Boolean = false
 
     var hardwareStatus: AudioFxHardwareStatus = AudioFxHardwareStatus()
         private set
@@ -180,6 +182,13 @@ object AudioFxController {
     }
 
     @Synchronized
+    fun setSplitMonoBypass(bypass: Boolean) {
+        if (splitMonoBypass == bypass) return
+        splitMonoBypass = bypass
+        applyCurrentFx()
+    }
+
+    @Synchronized
     private fun applyCurrentFx() {
         val anyBandActive = currentBands.any { abs(it) > 0.02f }
         val eqActive = currentPreset != EqPreset.FLAT || anyBandActive
@@ -202,7 +211,7 @@ object AudioFxController {
         bassBoost?.let { bass ->
             runCatching {
                 val strength = EqMath.bassNormalizedToStrength(currentBass)
-                val active = strength > 10
+                val active = !splitMonoBypass && strength > 10
                 bass.enabled = active
                 if (bass.strengthSupported && active) {
                     bass.setStrength(strength)

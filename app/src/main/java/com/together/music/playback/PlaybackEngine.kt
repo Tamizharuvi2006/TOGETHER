@@ -5,9 +5,11 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -28,6 +30,7 @@ import kotlinx.coroutines.flow.*
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -59,7 +62,8 @@ data class PlaybackSnapshot(
     val bassBoostStrength: Float = 0f,
     val fxHardwareSupported: Boolean = true,
     val eqBandLabels: List<String> = EqMath.DEFAULT_BAND_LABELS,
-    val audioCacheBytes: Long = 0L
+    val audioCacheBytes: Long = 0L,
+    val systemMonoAudio: Boolean = false
 )
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -106,6 +110,8 @@ object PlaybackEngine {
     private var endedHandler: (() -> Unit)? = null
     private var metadataHandler: ((String, String, String) -> Unit)? = null
     private var localStateHandler: ((Boolean, Long) -> Unit)? = null
+    @Volatile
+    private var activeAudioTrack: WeakReference<AudioTrack>? = null
     private val ticker = object : Runnable {
         override fun run() {
             nativePlayer?.let { p ->
@@ -117,6 +123,9 @@ object PlaybackEngine {
                             durationSec = p.duration.takeIf { d -> d > 0 }?.div(1000f) ?: it.durationSec,
                             videoTrackCount = p.currentTracks.groups.count { g -> g.type == C.TRACK_TYPE_VIDEO }
                         )
+                    }
+                    if (channelProcessor.mode == AudioChannelMode.LEFT || channelProcessor.mode == AudioChannelMode.RIGHT) {
+                        applyStereoBalanceToTrack(masterVol = p.volume)
                     }
                     if (nextHandler == null && _snapshot.value.isPlaying && ++tickCounter % 4 == 0) {
                         saveBackgroundCheckpoint()
@@ -174,14 +183,42 @@ object PlaybackEngine {
         }
     }
 
+    fun detectSystemMonoAudio(context: Context): Boolean = runCatching {
+        Settings.System.getInt(context.contentResolver, "master_mono", 0) == 1
+    }.getOrDefault(false)
+
     fun refreshHeadphoneStatus(context: Context) {
         val connected = detectHeadphonesConnected(context)
-        _snapshot.update { it.copy(headphonesConnected = connected) }
+        val sysMono = detectSystemMonoAudio(context)
+        _snapshot.update { it.copy(headphonesConnected = connected, systemMonoAudio = sysMono) }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyStereoBalanceToTrack(
+        track: AudioTrack? = activeAudioTrack?.get(),
+        masterVol: Float = nativePlayer?.volume ?: 1f
+    ) {
+        if (track == null) return
+        val (lGain, rGain) = hardwareStereoGains(channelProcessor.mode, masterVol)
+        runCatching { track.setStereoVolume(lGain, rGain) }
     }
 
     fun setChannelMode(mode: AudioChannelMode) {
+        val changed = channelProcessor.mode != mode
         channelProcessor.mode = mode
-        _snapshot.update { it.copy(channelMode = mode) }
+        val isSplitEar = mode == AudioChannelMode.LEFT || mode == AudioChannelMode.RIGHT
+        AudioFxController.setSplitMonoBypass(isSplitEar)
+        if (changed) {
+            // Re-applying AudioAttributes disables Spatializer/Dolby HRTF crossfeed on split modes
+            // and flushes stale pre-split AudioTrack frames immediately.
+            nativePlayer?.setAudioAttributes(
+                buildAudioAttributes(enableSpatial = dolbyEnabled && mode == AudioChannelMode.BOTH),
+                false
+            )
+        }
+        applyStereoBalanceToTrack()
+        val sysMono = appContext?.let { detectSystemMonoAudio(it) } ?: _snapshot.value.systemMonoAudio
+        _snapshot.update { it.copy(channelMode = mode, systemMonoAudio = sysMono) }
     }
 
     fun setSpeedMode(mode: PlaybackSpeedMode) {
@@ -296,6 +333,7 @@ object PlaybackEngine {
             }
         }
         val hp = detectHeadphonesConnected(context)
+        val sysMono = detectSystemMonoAudio(context)
         val cacheBytes = AudioCacheManager.getCacheSizeBytes(context)
         _snapshot.update {
             it.copy(
@@ -307,7 +345,8 @@ object PlaybackEngine {
                 eqPreset = eqPreset,
                 eqBands = eqBands,
                 bassBoostStrength = bassBoostStrength,
-                audioCacheBytes = cacheBytes
+                audioCacheBytes = cacheBytes,
+                systemMonoAudio = sysMono
             )
         }
         if (!deviceCallbackRegistered) {
@@ -334,13 +373,21 @@ object PlaybackEngine {
                 .setEnableFloatOutput(qualityPreset == AudioQualityPreset.STUDIO)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessors(arrayOf(channelProcessor))
+                .setAudioTrackProvider { audioTrackConfig, audioAttributes, audioSessionId ->
+                    DefaultAudioSink.AudioTrackProvider.DEFAULT
+                        .getAudioTrack(audioTrackConfig, audioAttributes, audioSessionId)
+                        .also { track ->
+                            activeAudioTrack = WeakReference(track)
+                            applyStereoBalanceToTrack(track, nativePlayer?.volume ?: 1f)
+                        }
+                }
                 .build()
         }
         nativePlayer = ExoPlayer.Builder(context.applicationContext, renderersFactory)
             .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(35000, 120000, 1200, 3000).build())
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build().apply {
-                setAudioAttributes(buildAudioAttributes(dolbyEnabled), true)
+                setAudioAttributes(buildAudioAttributes(dolbyEnabled && channelProcessor.mode == AudioChannelMode.BOTH), true)
                 playbackParameters = PlaybackParameters(speedMode.speed, speedMode.pitch)
                 trackSelectionParameters = trackSelectionParameters.buildUpon()
                     .setMaxAudioChannelCount(8)
@@ -360,6 +407,7 @@ object PlaybackEngine {
                     }
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         _snapshot.update { it.copy(isPlaying = isPlaying) }
+                        if (isPlaying) applyStereoBalanceToTrack()
                         if (!isPlaying) refreshAudioCacheSize()
                     }
                     override fun onPlaybackStateChanged(state: Int) {
@@ -367,6 +415,7 @@ object PlaybackEngine {
                             ready = state == Player.STATE_READY || state == Player.STATE_ENDED) }
                         if (state == Player.STATE_READY) {
                             refreshAudioCacheSize()
+                            applyStereoBalanceToTrack()
                         }
                         if (state == Player.STATE_ENDED) {
                             val handler = endedHandler
@@ -479,7 +528,7 @@ object PlaybackEngine {
         lowData = preset == AudioQualityPreset.SAVER
         dolbyEnabled = dolby
         _snapshot.update { it.copy(qualityPreset = preset, dolbyEnabled = dolby) }
-        nativePlayer?.setAudioAttributes(buildAudioAttributes(dolby), true)
+        nativePlayer?.setAudioAttributes(buildAudioAttributes(dolby && channelProcessor.mode == AudioChannelMode.BOTH), true)
         if (floatChanged && nativePlayer != null && context != null) {
             val wasPlaying = wantsPlay
             val pos = _snapshot.value.positionSec
@@ -556,13 +605,15 @@ object PlaybackEngine {
                 _snapshot.update { it.copy(audioMime = result.audioMime, bitrateKbps = result.bitrateKbps, isSurround = result.isSurround, durationSec = result.duration.toFloat()) }
                 nativePlayer?.apply {
                     playbackParameters = PlaybackParameters(speedMode.speed, speedMode.pitch)
-                    volume = if (wantsPlay) 0.15f else 1f
+                    val initialVol = if (wantsPlay) 0.15f else 1f
+                    volume = initialVol
+                    applyStereoBalanceToTrack(masterVol = initialVol)
                     setMediaSource(audio)
                     seekTo((pendingPosition * 1000).toLong())
                     prepare()
                     playWhenReady = wantsPlay
                 }
-                if (wantsPlay) fadeInSmoothly()
+                if (wantsPlay) fadeInSmoothly() else applyStereoBalanceToTrack(masterVol = 1f)
                 android.util.Log.i("TogetherPlayback", "mode=audio-only audioMime=${result.audioMime} kbps=${result.bitrateKbps} surround=${result.isSurround} videoSource=false")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -583,7 +634,13 @@ object PlaybackEngine {
         }
         nativePlayer?.play()
     }
-    fun pause() { fadeJob?.cancel(); wantsPlay = false; nativePlayer?.volume = 1f; nativePlayer?.pause() }
+    fun pause() {
+        fadeJob?.cancel()
+        wantsPlay = false
+        nativePlayer?.volume = 1f
+        applyStereoBalanceToTrack(masterVol = 1f)
+        nativePlayer?.pause()
+    }
     fun pauseFromSync() = pause()
     fun fadeOutAndPause(durationMs: Long = 1200L) {
         fadeJob?.cancel()
@@ -596,12 +653,15 @@ object PlaybackEngine {
             val steps = 12
             val stepDelay = (durationMs / steps).coerceAtLeast(30L)
             for (i in steps - 1 downTo 0) {
-                player.volume = (i.toFloat() / steps).coerceIn(0f, 1f)
+                val vol = (i.toFloat() / steps).coerceIn(0f, 1f)
+                player.volume = vol
+                applyStereoBalanceToTrack(masterVol = vol)
                 delay(stepDelay)
             }
             wantsPlay = false
             player.pause()
             player.volume = 1f
+            applyStereoBalanceToTrack(masterVol = 1f)
             saveBackgroundCheckpoint()
         }
     }
@@ -611,10 +671,14 @@ object PlaybackEngine {
         fadeJob = scope.launch {
             for (step in 1..6) {
                 if (!wantsPlay) break
-                player.volume = (0.15f + step * (0.85f / 6f)).coerceIn(0.15f, 1f)
+                val vol = (0.15f + step * (0.85f / 6f)).coerceIn(0.15f, 1f)
+                player.volume = vol
+                applyStereoBalanceToTrack(masterVol = vol)
                 delay(65L)
             }
             player.volume = 1f
+            delay(40L)
+            applyStereoBalanceToTrack(masterVol = 1f)
         }
     }
     fun togglePlayPause() { if (wantsPlay) pause() else play() }

@@ -3,11 +3,16 @@ package com.together.music
 import com.together.music.data.MusicTrack
 import com.together.music.data.SharedQueueItem
 import com.together.music.playback.AudioCacheManager
+import com.together.music.playback.AudioChannelMode
 import com.together.music.playback.AudioQualityPreset
 import com.together.music.playback.EqMath
 import com.together.music.playback.EqPreset
 import com.together.music.playback.PlaybackSpeedMode
 import com.together.music.playback.QueueMath
+import com.together.music.playback.downmixFrameToStereoFloat
+import com.together.music.playback.hardwareStereoGains
+import com.together.music.playback.routeStereoFloat
+import com.together.music.playback.routeStereoShort
 import org.junit.Assert.*
 import org.junit.Test
 import kotlin.random.Random
@@ -74,7 +79,7 @@ class AudioUpgradeTest {
         var queue = emptyList<MusicTrack>()
         queue = QueueMath.appendFifo(queue, a)
         queue = QueueMath.appendFifo(queue, b)
-        queue = QueueMath.appendFifo(queue, b) // duplicate ignored
+        queue = QueueMath.appendFifo(queue, b)
         assertEquals(listOf(a, b), queue)
 
         queue = QueueMath.appendAllFifo(queue, listOf(b, c))
@@ -100,5 +105,35 @@ class AudioUpgradeTest {
         val pickedShared = QueueMath.pickNextSharedItem(shared, shuffle = true, random = Random(7))
         assertNotNull(pickedShared)
         assertTrue(pickedShared in shared)
+    }
+
+    @Test fun channelSplitZeroesMutedChannelAndDownmixesMonoAndSurround() {
+        // Hardware stereo gains strictly zero the muted channel
+        assertEquals(0.8f to 0f, hardwareStereoGains(AudioChannelMode.LEFT, 0.8f))
+        assertEquals(0f to 0.8f, hardwareStereoGains(AudioChannelMode.RIGHT, 0.8f))
+        assertEquals(0.8f to 0.8f, hardwareStereoGains(AudioChannelMode.BOTH, 0.8f))
+        assertEquals(0.8f to 0.8f, hardwareStereoGains(AudioChannelMode.SWAP, 0.8f))
+
+        // Stereo short routing
+        val (lOnlyL, lOnlyR) = routeStereoShort(10000, -4000, AudioChannelMode.LEFT)
+        assertTrue(lOnlyL != 0.toShort())
+        assertEquals(0.toShort(), lOnlyR)
+
+        val (rOnlyL, rOnlyR) = routeStereoShort(10000, -4000, AudioChannelMode.RIGHT)
+        assertEquals(0.toShort(), rOnlyL)
+        assertTrue(rOnlyR != 0.toShort())
+
+        // Mono 1-channel expands then isolates cleanly
+        val monoDown = downmixFrameToStereoFloat(floatArrayOf(0.5f), 1)
+        val monoLeft = routeStereoFloat(monoDown.first, monoDown.second, AudioChannelMode.LEFT)
+        assertEquals(0.65f, monoLeft.first, 0.001f)
+        assertEquals(0f, monoLeft.second, 0.0001f)
+
+        // 5.1 surround downmix + RIGHT isolation produces strict zero on Left channel
+        val surround = floatArrayOf(0.4f, -0.4f, 0.2f, 0.1f, 0.3f, -0.3f)
+        val down6 = downmixFrameToStereoFloat(surround, 6)
+        val rightIso = routeStereoFloat(down6.first, down6.second, AudioChannelMode.RIGHT)
+        assertEquals(0f, rightIso.first, 0.0001f)
+        assertNotEquals(0f, rightIso.second)
     }
 }

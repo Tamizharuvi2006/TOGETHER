@@ -182,6 +182,7 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     private var lastHeartbeatPublishMs = 0L
     private var lastNotifiedInviteId: String? = null
     private var activityJob: Job? = null
+    @Volatile private var lastLocalChannelChangeMs = 0L
 
     init {
         PlaybackEngine.setHandlers(
@@ -269,7 +270,8 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             connections.pairSession.collect { session ->
                 mutable.update { it.copy(pairSession = session) }
                 val assigned = session.myChannel
-                if (session.active && assigned != null && state.value.connection.paired && playback.value.channelMode != assigned) {
+                val recentlyEdited = System.currentTimeMillis() - lastLocalChannelChangeMs < 1800L
+                if (session.active && assigned != null && state.value.connection.paired && playback.value.channelMode != assigned && !recentlyEdited) {
                     PlaybackEngine.setChannelMode(assigned)
                     mutable.update { it.copy(channelMode = assigned) }
                 }
@@ -672,28 +674,39 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun refreshAudioRouting() = PlaybackEngine.refreshHeadphoneStatus(getApplication())
+
     fun leaveSession() {
+        lastLocalChannelChangeMs = System.currentTimeMillis()
         PlaybackEngine.setChannelMode(AudioChannelMode.BOTH)
         mutable.update { it.copy(channelMode = AudioChannelMode.BOTH) }
         viewModelScope.launch { connections.leaveSession() }
     }
 
     fun setChannelMode(mode: AudioChannelMode) {
+        lastLocalChannelChangeMs = System.currentTimeMillis()
         PlaybackEngine.setChannelMode(mode)
         mutable.update { it.copy(channelMode = mode) }
-        if (state.value.connection.paired && state.value.pairSession.active) {
+        if (state.value.connection.paired) {
+            val partnerSide = when (mode) {
+                AudioChannelMode.LEFT -> AudioChannelMode.RIGHT
+                AudioChannelMode.RIGHT -> AudioChannelMode.LEFT
+                AudioChannelMode.SWAP -> AudioChannelMode.SWAP
+                AudioChannelMode.BOTH -> AudioChannelMode.BOTH
+            }
             viewModelScope.launch {
-                connections.publishChannelSplit(mode, state.value.pairSession.partnerChannel)
+                connections.publishChannelSplit(mode, partnerSide)
             }
         }
     }
 
     fun swapChannelSplit() {
+        lastLocalChannelChangeMs = System.currentTimeMillis()
         val curMine = state.value.channelMode
         val nextMine = curMine.swapped()
         PlaybackEngine.setChannelMode(nextMine)
         mutable.update { it.copy(channelMode = nextMine) }
-        if (state.value.connection.paired && state.value.pairSession.active) {
+        if (state.value.connection.paired) {
             val curPartner = state.value.pairSession.partnerChannel
             val nextPartner = curPartner?.swapped() ?: nextMine.swapped()
             viewModelScope.launch { connections.publishChannelSplit(nextMine, nextPartner) }
@@ -701,6 +714,7 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun randomizeChannelSplit() {
+        lastLocalChannelChangeMs = System.currentTimeMillis()
         val leftFirst = kotlin.random.Random.nextBoolean()
         val mySide = if (leftFirst) AudioChannelMode.LEFT else AudioChannelMode.RIGHT
         val partnerSide = if (leftFirst) AudioChannelMode.RIGHT else AudioChannelMode.LEFT
@@ -712,9 +726,10 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun resetBothChannels() {
+        lastLocalChannelChangeMs = System.currentTimeMillis()
         PlaybackEngine.setChannelMode(AudioChannelMode.BOTH)
         mutable.update { it.copy(channelMode = AudioChannelMode.BOTH) }
-        if (state.value.connection.paired && state.value.pairSession.active) {
+        if (state.value.connection.paired) {
             viewModelScope.launch { connections.publishChannelSplit(AudioChannelMode.BOTH, AudioChannelMode.BOTH) }
         }
     }
