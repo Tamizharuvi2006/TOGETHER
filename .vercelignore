@@ -1,0 +1,5 @@
+# Only upload the static website when deploying this Android repository.
+/*
+!/website/
+!/vercel.json
+!/.vercelignore
