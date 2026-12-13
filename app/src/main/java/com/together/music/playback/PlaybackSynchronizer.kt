@@ -1,6 +1,8 @@
 package com.together.music.playback
 
 import com.together.music.data.MusicTrack
+import com.together.music.data.SharedQueueItem
+import kotlin.random.Random
 
 data class PlaybackState(
     val playing: Boolean = false,
@@ -66,5 +68,42 @@ object PlaybackSynchronizer {
             queue = updatedQueue,
             history = history.dropLast(1)
         )
+    }
+}
+
+object QueueMath {
+    fun appendFifo(queue: List<MusicTrack>, track: MusicTrack): List<MusicTrack> {
+        if (queue.any { it.videoId == track.videoId }) return queue
+        return queue + track
+    }
+
+    fun appendAllFifo(queue: List<MusicTrack>, additions: List<MusicTrack>): List<MusicTrack> {
+        val seen = queue.mapTo(HashSet()) { it.videoId }
+        val filtered = additions.filter { seen.add(it.videoId) }
+        return if (filtered.isEmpty()) queue else queue + filtered
+    }
+
+    fun insertNext(queue: List<MusicTrack>, track: MusicTrack): List<MusicTrack> =
+        listOf(track) + queue.filterNot { it.videoId == track.videoId }
+
+    fun moveToFront(queue: List<MusicTrack>, videoId: String): List<MusicTrack> {
+        val target = queue.firstOrNull { it.videoId == videoId } ?: return queue
+        return listOf(target) + queue.filterNot { it.videoId == videoId }
+    }
+
+    fun pickNextLocalIndex(queue: List<MusicTrack>, shuffle: Boolean, random: Random = Random.Default): Int? {
+        if (queue.isEmpty()) return null
+        if (!shuffle || queue.size == 1) return 0
+        return random.nextInt(queue.size)
+    }
+
+    fun pickNextSharedItem(
+        sharedQueue: List<SharedQueueItem>,
+        shuffle: Boolean,
+        random: Random = Random.Default
+    ): SharedQueueItem? {
+        if (sharedQueue.isEmpty()) return null
+        if (!shuffle || sharedQueue.size == 1) return sharedQueue.first()
+        return sharedQueue[random.nextInt(sharedQueue.size)]
     }
 }

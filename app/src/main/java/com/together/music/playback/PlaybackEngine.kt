@@ -12,15 +12,14 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.together.music.data.MusicRepository
 import com.together.music.data.MusicTrack
 import com.together.music.data.TogetherConnectionHub
@@ -53,7 +52,14 @@ data class PlaybackSnapshot(
     val dolbyEnabled: Boolean = true,
     val channelMode: AudioChannelMode = AudioChannelMode.BOTH,
     val headphonesConnected: Boolean = false,
-    val videoTrackCount: Int = 0
+    val videoTrackCount: Int = 0,
+    val speedMode: PlaybackSpeedMode = PlaybackSpeedMode.NORMAL,
+    val eqPreset: EqPreset = EqPreset.FLAT,
+    val eqBands: List<Float> = EqPreset.FLAT.normalizedBands,
+    val bassBoostStrength: Float = 0f,
+    val fxHardwareSupported: Boolean = true,
+    val eqBandLabels: List<String> = EqMath.DEFAULT_BAND_LABELS,
+    val audioCacheBytes: Long = 0L
 )
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -84,6 +90,10 @@ object PlaybackEngine {
     private var lowData = false
     private var qualityPreset = AudioQualityPreset.STUDIO
     private var dolbyEnabled = true
+    private var speedMode = PlaybackSpeedMode.NORMAL
+    private var eqPreset = EqPreset.FLAT
+    private var eqBands = EqPreset.FLAT.normalizedBands
+    private var bassBoostStrength = 0f
     private var pendingPosition = 0f
     private var recoveryCount = 0
     private var currentTier = 0
@@ -174,11 +184,111 @@ object PlaybackEngine {
         _snapshot.update { it.copy(channelMode = mode) }
     }
 
+    fun setSpeedMode(mode: PlaybackSpeedMode) {
+        speedMode = mode
+        appContext?.getSharedPreferences("together_session_cache", Context.MODE_PRIVATE)
+            ?.edit()?.putString("speed_mode", mode.id)?.apply()
+        nativePlayer?.playbackParameters = PlaybackParameters(mode.speed, mode.pitch)
+        _snapshot.update { it.copy(speedMode = mode) }
+    }
+
+    fun setEqPreset(preset: EqPreset) {
+        val targetBands = if (preset == EqPreset.CUSTOM) eqBands else preset.normalizedBands
+        val targetBass = if (preset == EqPreset.CUSTOM) bassBoostStrength else preset.defaultBass
+        eqPreset = preset
+        eqBands = EqMath.normalizeBandList(targetBands, 5)
+        bassBoostStrength = targetBass.coerceIn(0f, 1f)
+        persistFxPrefs()
+        val fx = AudioFxController.updateSettings(eqPreset, eqBands, bassBoostStrength)
+        _snapshot.update {
+            it.copy(
+                eqPreset = eqPreset,
+                eqBands = eqBands,
+                bassBoostStrength = bassBoostStrength,
+                fxHardwareSupported = fx.supported,
+                eqBandLabels = fx.bandLabels
+            )
+        }
+    }
+
+    fun setEqBand(bandIndex: Int, levelNormalized: Float) {
+        if (bandIndex !in 0..4) return
+        val updated = eqBands.toMutableList().apply { set(bandIndex, levelNormalized.coerceIn(-1f, 1f)) }
+        eqPreset = EqPreset.CUSTOM
+        eqBands = updated
+        persistFxPrefs()
+        val fx = AudioFxController.updateSettings(eqPreset, eqBands, bassBoostStrength)
+        _snapshot.update {
+            it.copy(
+                eqPreset = eqPreset,
+                eqBands = eqBands,
+                fxHardwareSupported = fx.supported,
+                eqBandLabels = fx.bandLabels
+            )
+        }
+    }
+
+    fun setBassBoost(strengthNormalized: Float) {
+        bassBoostStrength = strengthNormalized.coerceIn(0f, 1f)
+        if (eqPreset == EqPreset.FLAT && bassBoostStrength > 0.02f) {
+            eqPreset = EqPreset.CUSTOM
+        }
+        persistFxPrefs()
+        val fx = AudioFxController.updateSettings(eqPreset, eqBands, bassBoostStrength)
+        _snapshot.update {
+            it.copy(
+                eqPreset = eqPreset,
+                bassBoostStrength = bassBoostStrength,
+                fxHardwareSupported = fx.supported
+            )
+        }
+    }
+
+    fun resetAudioFx() {
+        setEqPreset(EqPreset.FLAT)
+        setSpeedMode(PlaybackSpeedMode.NORMAL)
+    }
+
+    fun refreshAudioCacheSize() {
+        val ctx = appContext ?: return
+        _snapshot.update { it.copy(audioCacheBytes = AudioCacheManager.getCacheSizeBytes(ctx)) }
+    }
+
+    fun clearAudioCache(): Long {
+        val ctx = appContext ?: return 0L
+        val remaining = AudioCacheManager.clearCache(ctx)
+        _snapshot.update { it.copy(audioCacheBytes = remaining) }
+        return remaining
+    }
+
+    private fun persistFxPrefs() {
+        appContext?.getSharedPreferences("together_session_cache", Context.MODE_PRIVATE)
+            ?.edit()
+            ?.putString("eq_preset", eqPreset.id)
+            ?.putString("eq_bands_csv", EqMath.encodeBandsCsv(eqBands))
+            ?.putFloat("bass_boost_strength", bassBoostStrength)
+            ?.apply()
+    }
+
     fun init(context: Context) {
         appContext = context.applicationContext
         val prefs = appContext?.getSharedPreferences("together_session_cache", Context.MODE_PRIVATE)
         if (prefs != null) {
             keepPlayingOnClose = prefs.getBoolean("keep_playing_on_close", true)
+            qualityPreset = AudioQualityPreset.fromId(prefs.getString("audio_quality", qualityPreset.id))
+            dolbyEnabled = prefs.getBoolean("dolby_enabled", dolbyEnabled)
+            speedMode = PlaybackSpeedMode.fromId(prefs.getString("speed_mode", speedMode.id))
+            eqPreset = EqPreset.fromId(prefs.getString("eq_preset", eqPreset.id))
+            eqBands = EqMath.decodeBandsCsv(prefs.getString("eq_bands_csv", null))
+            bassBoostStrength = prefs.getFloat("bass_boost_strength", eqPreset.defaultBass).coerceIn(0f, 1f)
+            AudioFxController.updateSettings(eqPreset, eqBands, bassBoostStrength)
+            if (bgQueue.isEmpty()) {
+                val restoredQueue = decodeSavedQueue(prefs.getString("last_queue_json", null))
+                if (restoredQueue.isNotEmpty()) {
+                    bgQueue = restoredQueue
+                    updateQueueAvailability(hasNext = bgQueue.isNotEmpty() || bgRepeatOne, hasPrevious = bgHistory.isNotEmpty())
+                }
+            }
             if (_snapshot.value.track == null) {
                 decodeSavedTrack(prefs.getString("last_track_json", null))?.let { savedTrack ->
                     restoreLastTrack(context, savedTrack, prefs.getFloat("last_pos_sec", 0f))
@@ -186,7 +296,20 @@ object PlaybackEngine {
             }
         }
         val hp = detectHeadphonesConnected(context)
-        _snapshot.update { it.copy(headphonesConnected = hp, channelMode = channelProcessor.mode) }
+        val cacheBytes = AudioCacheManager.getCacheSizeBytes(context)
+        _snapshot.update {
+            it.copy(
+                headphonesConnected = hp,
+                channelMode = channelProcessor.mode,
+                qualityPreset = qualityPreset,
+                dolbyEnabled = dolbyEnabled,
+                speedMode = speedMode,
+                eqPreset = eqPreset,
+                eqBands = eqBands,
+                bassBoostStrength = bassBoostStrength,
+                audioCacheBytes = cacheBytes
+            )
+        }
         if (!deviceCallbackRegistered) {
             deviceCallbackRegistered = true
             runCatching {
@@ -218,6 +341,7 @@ object PlaybackEngine {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build().apply {
                 setAudioAttributes(buildAudioAttributes(dolbyEnabled), true)
+                playbackParameters = PlaybackParameters(speedMode.speed, speedMode.pitch)
                 trackSelectionParameters = trackSelectionParameters.buildUpon()
                     .setMaxAudioChannelCount(8)
                     .setMaxAudioBitrate(Int.MAX_VALUE)
@@ -225,14 +349,25 @@ object PlaybackEngine {
                 setHandleAudioBecomingNoisy(true)
                 addListener(object : Player.Listener {
                     override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                        _snapshot.update { it.copy(audioSessionId = audioSessionId) }
+                        val fx = AudioFxController.attachToSession(audioSessionId)
+                        _snapshot.update {
+                            it.copy(
+                                audioSessionId = audioSessionId,
+                                fxHardwareSupported = fx.supported,
+                                eqBandLabels = fx.bandLabels
+                            )
+                        }
                     }
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         _snapshot.update { it.copy(isPlaying = isPlaying) }
+                        if (!isPlaying) refreshAudioCacheSize()
                     }
                     override fun onPlaybackStateChanged(state: Int) {
                         _snapshot.update { it.copy(isBuffering = state == Player.STATE_BUFFERING,
                             ready = state == Player.STATE_READY || state == Player.STATE_ENDED) }
+                        if (state == Player.STATE_READY) {
+                            refreshAudioCacheSize()
+                        }
                         if (state == Player.STATE_ENDED) {
                             val handler = endedHandler
                             if (handler != null) {
@@ -262,7 +397,16 @@ object PlaybackEngine {
                         _snapshot.update { it.copy(isPlaying = false, isBuffering = false, error = message) }
                     }
                 })
-                _snapshot.update { it.copy(audioSessionId = audioSessionId, qualityPreset = qualityPreset, dolbyEnabled = dolbyEnabled) }
+                val fxInit = AudioFxController.attachToSession(audioSessionId)
+                _snapshot.update {
+                    it.copy(
+                        audioSessionId = audioSessionId,
+                        qualityPreset = qualityPreset,
+                        dolbyEnabled = dolbyEnabled,
+                        fxHardwareSupported = fxInit.supported,
+                        eqBandLabels = fxInit.bandLabels
+                    )
+                }
             }
         handler.removeCallbacks(ticker)
         handler.post(ticker)
@@ -397,12 +541,21 @@ object PlaybackEngine {
                 val result = resolver.resolve(track.videoId, qualityPreset = qualityPreset, preferDolby = dolbyEnabled, firstTier = firstTier)
                 ensureActive()
                 if (token != generation) return@launch
-                val factory = DefaultMediaSourceFactory(OkHttpDataSource.Factory(streamHttpClient).setUserAgent("Mozilla/5.0"))
-                val audio = factory.createMediaSource(MediaItem.Builder().setUri(result.audioUrl).setMimeType(result.audioMime).build())
+                val ctx = appContext ?: return@launch
+                val factory = AudioCacheManager.createMediaSourceFactory(ctx, streamHttpClient)
+                val cacheKey = AudioCacheManager.buildAudioCacheKey(track.videoId, qualityPreset)
+                val audio = factory.createMediaSource(
+                    MediaItem.Builder()
+                        .setUri(result.audioUrl)
+                        .setMimeType(result.audioMime)
+                        .setCustomCacheKey(cacheKey)
+                        .build()
+                )
                 currentTier = result.tier
                 if (result.title.isNotBlank()) metadataHandler?.invoke(track.videoId, result.title, result.artist)
                 _snapshot.update { it.copy(audioMime = result.audioMime, bitrateKbps = result.bitrateKbps, isSurround = result.isSurround, durationSec = result.duration.toFloat()) }
                 nativePlayer?.apply {
+                    playbackParameters = PlaybackParameters(speedMode.speed, speedMode.pitch)
                     volume = if (wantsPlay) 0.15f else 1f
                     setMediaSource(audio)
                     seekTo((pendingPosition * 1000).toLong())
@@ -572,8 +725,7 @@ object PlaybackEngine {
     }
     fun skipPrevious() {
         if (_snapshot.value.positionSec > 4f) {
-            seekTo(0f)
-            saveBackgroundCheckpoint(0f)
+            seekFromExternalControl(0f)
             return
         }
         val custom = previousHandler
@@ -589,6 +741,7 @@ object PlaybackEngine {
     fun releaseWebView() { // Explicit reset only; ViewModel teardown leaves active service alive.
         detachedRadioJob?.cancel()
         generation++; resolving?.cancel(); handler.removeCallbacks(ticker)
+        AudioFxController.release()
         nativePlayer?.release(); nativePlayer = null
         _snapshot.value = PlaybackSnapshot()
     }

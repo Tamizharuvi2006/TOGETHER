@@ -14,8 +14,8 @@ android {
         applicationId = "com.together.music"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val key = local.getProperty("YOUTUBE_API_KEY", "").replace("\\", "\\\\").replace("\"", "\\\"")
         buildConfigField("String", "YOUTUBE_API_KEY", "\"$key\"")
@@ -27,6 +27,8 @@ android {
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
     implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-database:1.5.1")
+    implementation("androidx.media3:media3-datasource:1.5.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.5.1")
     implementation("androidx.media:media:1.7.0")
     implementation("com.github.maxrave-dev:PipePipeExtractor:78e6f0d162")

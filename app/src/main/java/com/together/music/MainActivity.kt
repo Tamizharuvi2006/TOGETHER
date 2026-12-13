@@ -22,6 +22,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode as AnimRepeatMode
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -32,6 +33,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
@@ -2516,7 +2518,7 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
     var soundControls by remember { mutableStateOf(false) }
     var splitSheet by remember { mutableStateOf(false) }
     var sleepSheet by remember { mutableStateOf(false) }
-    if (soundControls) SoundControlsSheet { soundControls = false }
+    if (soundControls) SoundControlsSheet(state = state, playback = playback, vm = vm) { soundControls = false }
     if (splitSheet) ChannelSplitSheet(state = state, playback = playback, vm = vm, onDismiss = { splitSheet = false })
     if (sleepSheet) SleepTimerSheet(state = state, vm = vm, onDismiss = { sleepSheet = false })
     var seeking by remember { mutableStateOf(false) }
@@ -2576,9 +2578,9 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    val contextLabel = playlistTitle
+                    val contextLabel = state.syncNotice
+                        ?: playlistTitle
                         ?: state.activeMix?.title
-                        ?: state.syncNotice
                         ?: "${state.trendingRegion.label} Mix"
                     Text(
                         contextLabel,
@@ -2628,6 +2630,26 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                 if (showLyrics) {
                     LyricsPanel(track, position, duration, onSeek = vm::seekTo)
                 } else {
+                    val visualizerTransition = rememberInfiniteTransition(label = "coverVisualizer")
+                    val pulsePhase by visualizerTransition.animateFloat(
+                        initialValue = 0f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(2200, easing = LinearEasing),
+                            repeatMode = AnimRepeatMode.Reverse
+                        ),
+                        label = "pulsePhase"
+                    )
+                    val activeGlowAlpha by animateFloatAsState(
+                        targetValue = if (playback.isPlaying) (.22f + pulsePhase * .22f) else .08f,
+                        animationSpec = tween(420),
+                        label = "glowAlpha"
+                    )
+                    val pulseScale by animateFloatAsState(
+                        targetValue = if (playback.isPlaying) (.98f + pulsePhase * .06f) else 1f,
+                        animationSpec = tween(420),
+                        label = "pulseScale"
+                    )
                     val isSquareCover = remember(track.videoId, track.thumbnail) {
                         track.artworkUrls(preferHighRes = true).firstOrNull()?.contains("googleusercontent.com") == true
                     }
@@ -2643,12 +2665,33 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                             .fillMaxWidth()
                             .aspectRatio(16f / 9f)
                     }
-                    Box(
-                        artModifier
-                            .clip(RoundedCornerShape(18.dp))
-                            .border(1.dp, Color.White.copy(alpha = .12f), RoundedCornerShape(18.dp))
-                    ) {
-                        TrackArtwork(track, Modifier.fillMaxSize(), cornerRadius = 18.dp, preferHighRes = true)
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(0.92f)
+                                .aspectRatio(if (isSquareCover) 1f else 1.35f)
+                                .graphicsLayer {
+                                    scaleX = pulseScale
+                                    scaleY = pulseScale
+                                }
+                                .background(
+                                    Brush.radialGradient(
+                                        colors = listOf(
+                                            accentBg.copy(alpha = activeGlowAlpha),
+                                            Lavender.copy(alpha = activeGlowAlpha * .55f),
+                                            if (state.connection.paired) Mint.copy(alpha = activeGlowAlpha * .24f) else Color.Transparent,
+                                            Color.Transparent
+                                        )
+                                    )
+                                )
+                        )
+                        Box(
+                            artModifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .border(1.dp, Color.White.copy(alpha = if (playback.isPlaying) .20f else .12f), RoundedCornerShape(18.dp))
+                        ) {
+                            TrackArtwork(track, Modifier.fillMaxSize(), cornerRadius = 18.dp, preferHighRes = true)
+                        }
                     }
                 }
             }
@@ -2980,17 +3023,50 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun QueueBottomSheet(state: UiState, vm: TogetherViewModel, onDismiss: () -> Unit) {
     val paired = state.connection.paired
+    val queueSize = if (paired) state.sharedQueue.size else state.queue.size
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Panel, contentColor = Color(0xFFF5F3FA), tonalElevation = 0.dp) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(if (paired) "Shared queue" else "Up next", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(if (paired) "Shared queue" else "Up next", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (queueSize == 0) "Empty" else if (queueSize == 1) "1 song queued" else "$queueSize songs queued",
+                        color = Muted,
+                        fontSize = 12.sp
+                    )
+                }
+                if (state.current != null) {
+                    TextButton(onClick = { vm.suggestUpNextToQueue() }) {
+                        Icon(Icons.Default.AutoAwesome, null, tint = Lavender, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Auto-fill", color = Lavender, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (queueSize > 0) {
+                    TextButton(onClick = { vm.clearQueue() }) {
+                        Text("Clear", color = Rose, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
             if (paired) {
                 if (state.sharedQueue.isEmpty()) {
-                    Text("No songs queued yet. Search for a song and tap Add to Queue.", color = Muted, fontSize = 14.sp)
+                    Text("No songs queued yet. Search for songs or tap Auto-fill for Up Next suggestions.", color = Muted, fontSize = 14.sp)
+                    if (state.current != null) {
+                        OutlinedButton(
+                            onClick = { vm.suggestUpNextToQueue() },
+                            shape = CircleShape,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, null, tint = Lavender, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Auto-fill shared queue", color = Lavender)
+                        }
+                    }
                 }
-                state.sharedQueue.forEach { item ->
+                state.sharedQueue.forEachIndexed { idx, item ->
                     val track = MusicTrack(item.videoId, item.title, item.channel, item.thumbnailUrl)
                     val addedLabel = if (item.addedByName.isNotBlank()) "Added by ${item.addedByName}" else item.channel
                     Row(
@@ -3002,6 +3078,11 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                             Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                             Text("${item.channel} · $addedLabel", maxLines = 1, overflow = TextOverflow.Ellipsis, color = Muted, fontSize = 12.sp)
                         }
+                        if (idx > 0) {
+                            IconButton(onClick = { vm.moveQueueItemNext(item.itemId) }) {
+                                Icon(Icons.Default.ArrowUpward, "Play next", tint = Mint, modifier = Modifier.size(18.dp))
+                            }
+                        }
                         IconButton(onClick = { vm.removeFromQueue(item.itemId) }) {
                             Icon(Icons.Default.Close, "Remove from queue", tint = Muted, modifier = Modifier.size(18.dp))
                         }
@@ -3009,7 +3090,18 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                 }
             } else {
                 if (state.queue.isEmpty()) {
-                    Text("No songs queued yet. Tap any song to generate Up Next suggestions.", color = Muted, fontSize = 14.sp)
+                    Text("No songs queued yet. Tap Auto-fill to generate Up Next suggestions.", color = Muted, fontSize = 14.sp)
+                    if (state.current != null) {
+                        OutlinedButton(
+                            onClick = { vm.suggestUpNextToQueue() },
+                            shape = CircleShape,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, null, tint = Lavender, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Auto-fill Up Next", color = Lavender)
+                        }
+                    }
                 }
                 state.queue.forEachIndexed { idx, track ->
                     Row(
@@ -3020,6 +3112,11 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                         Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                             Text(track.channel, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Muted, fontSize = 12.sp)
+                        }
+                        if (idx > 0) {
+                            IconButton(onClick = { vm.moveQueueItemNext(track.videoId) }) {
+                                Icon(Icons.Default.ArrowUpward, "Play next", tint = Mint, modifier = Modifier.size(18.dp))
+                            }
                         }
                         IconButton(onClick = { vm.removeFromQueue(track.videoId) }) {
                             Icon(Icons.Default.Close, "Remove from queue", tint = Muted, modifier = Modifier.size(18.dp))
@@ -3032,45 +3129,266 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun SoundControlsSheet(dismiss: () -> Unit) {
+@Composable private fun SoundControlsSheet(
+    state: UiState,
+    playback: PlaybackSnapshot,
+    vm: TogetherViewModel,
+    dismiss: () -> Unit
+) {
     val context = LocalContext.current
     var youtubeLogin by remember { mutableStateOf(false) }
     if (youtubeLogin) YouTubeSignInDialog { youtubeLogin = false }
+    LaunchedEffect(Unit) { vm.refreshAudioCache() }
     val audio = remember { context.getSystemService(android.content.Context.AUDIO_SERVICE) as AudioManager }
     val maximum = remember { audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
     var volume by remember { mutableFloatStateOf(audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat()) }
     var message by remember { mutableStateOf<String?>(null) }
-    ModalBottomSheet(onDismissRequest = dismiss, containerColor = Panel, tonalElevation = 0.dp) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-            ScreenIntro("MAKE IT SOUND RIGHT", "Your sound.", "Adjust the music volume on this phone.", Mint)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.AutoMirrored.Filled.VolumeUp, null, tint = Mint)
-                Text("Device volume", modifier = Modifier.weight(1f).padding(start = 12.dp), fontWeight = FontWeight.Medium)
-                Text("${(volume / maximum * 100).toInt()}%", color = Mint)
+    ModalBottomSheet(onDismissRequest = dismiss, containerColor = Panel, contentColor = Color(0xFFF5F3FA), tonalElevation = 0.dp) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(horizontal = 24.dp, vertical = 12.dp).padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("SOUND & EQUALIZER", color = Mint, fontSize = 11.sp, letterSpacing = 1.6.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Studio sound.", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    Text("Tune EQ, bass boost, playback speed & cache.", color = Muted, fontSize = 13.sp)
+                }
+                if (playback.speedMode != PlaybackSpeedMode.NORMAL || playback.eqPreset != EqPreset.FLAT || playback.bassBoostStrength > 0.02f) {
+                    TextButton(onClick = { vm.resetAudioFx() }) {
+                        Text("Reset", color = Lavender, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
-            Slider(value = volume, onValueChange = { next ->
-                runCatching {
-                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, next.toInt(), 0)
-                    volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat()
-                }.onFailure { message = "Use your phone's volume buttons to adjust sound." }
-            }, valueRange = 0f..maximum.toFloat(), steps = (maximum - 1).coerceAtLeast(0),
-                colors = SliderDefaults.colors(thumbColor = Mint, activeTrackColor = Mint, inactiveTrackColor = Background))
-            Text("The maximum follows your phone and connected headphones. Extra amplification depends on your device's sound features.", color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
-            OutlinedButton(onClick = {
-                runCatching { context.startActivity(Intent(Settings.ACTION_SOUND_SETTINGS)) }
-                    .onFailure { message = "Sound settings aren't available on this phone." }
-            }, modifier = Modifier.fillMaxWidth(), shape = CircleShape) {
-                Icon(Icons.Default.Tune, null, Modifier.size(18.dp))
-                Text("  Open phone sound settings")
+
+            Column(Modifier.fillMaxWidth().glass(14).padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Speed, null, tint = Lavender, modifier = Modifier.size(18.dp))
+                    Text("Playback speed & vibe", Modifier.weight(1f).padding(start = 10.dp), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text(playback.speedMode.shortLabel, color = Lavender, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PlaybackSpeedMode.entries.forEach { mode ->
+                        val selected = playback.speedMode == mode
+                        Text(
+                            mode.shortLabel,
+                            color = if (selected) Background else Muted,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(CircleShape)
+                                .background(if (selected) Lavender else Background.copy(alpha = .55f))
+                                .border(.8.dp, if (selected) Color.Transparent else Color.White.copy(alpha = .08f), CircleShape)
+                                .clickable { vm.setSpeedMode(mode) }
+                                .padding(vertical = 8.dp, horizontal = 4.dp)
+                        )
+                    }
+                }
+                Text(
+                    if (state.connection.paired && playback.speedMode != PlaybackSpeedMode.NORMAL) {
+                        "${playback.speedMode.detail} · Local playback speed on this phone"
+                    } else playback.speedMode.detail,
+                    color = Muted,
+                    fontSize = 11.sp
+                )
             }
-            HorizontalDivider(color = Muted.copy(alpha = .15f))
-            Text("Playback account", fontWeight = FontWeight.SemiBold)
-            Text("If a stream requires an account, sign in to YouTube on this phone. Your session stays on this device.", color = Muted, fontSize = 12.sp)
-            OutlinedButton(onClick = { youtubeLogin = true }, modifier = Modifier.fillMaxWidth(), shape = CircleShape) {
-                Text("Sign in to YouTube")
+
+            Column(Modifier.fillMaxWidth().glass(14).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Equalizer, null, tint = Mint, modifier = Modifier.size(18.dp))
+                    Text("In-app 5-band Equalizer", Modifier.weight(1f).padding(start = 10.dp), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text(
+                        if (!playback.fxHardwareSupported) "Device limited" else playback.eqPreset.label,
+                        color = if (playback.fxHardwareSupported) Mint else Rose,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(EqPreset.selectablePresets) { preset ->
+                        val selected = playback.eqPreset == preset
+                        Text(
+                            preset.label,
+                            color = if (selected) Background else Muted,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (selected) Mint else Background.copy(alpha = .55f))
+                                .border(.8.dp, if (selected) Color.Transparent else Color.White.copy(alpha = .08f), CircleShape)
+                                .clickable { vm.setEqPreset(preset) }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    playback.eqBands.take(5).forEachIndexed { idx, norm ->
+                        val freqLabel = playback.eqBandLabels.getOrElse(idx) { EqMath.DEFAULT_BAND_LABELS[idx] }
+                        EqBandVerticalControl(
+                            label = freqLabel,
+                            valueNormalized = norm,
+                            dbLabel = EqMath.normalizedToDbLabel(norm),
+                            modifier = Modifier.weight(1f),
+                            onChange = { nextNorm -> vm.setEqBand(idx, nextNorm) }
+                        )
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Bass boost", Modifier.weight(1f), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("${(playback.bassBoostStrength * 100f).toInt()}%", color = Lavender, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Slider(
+                        value = playback.bassBoostStrength,
+                        onValueChange = { vm.setBassBoost(it) },
+                        valueRange = 0f..1f,
+                        colors = SliderDefaults.colors(thumbColor = Lavender, activeTrackColor = Lavender, inactiveTrackColor = Background)
+                    )
+                }
+            }
+
+            Column(Modifier.fillMaxWidth().glass(14).padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.AutoMirrored.Filled.VolumeUp, null, tint = Mint, modifier = Modifier.size(18.dp))
+                    Text("Device volume", modifier = Modifier.weight(1f).padding(start = 10.dp), fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                    Text("${(volume / maximum * 100).toInt()}%", color = Mint, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Slider(
+                    value = volume,
+                    onValueChange = { next ->
+                        runCatching {
+                            audio.setStreamVolume(AudioManager.STREAM_MUSIC, next.toInt(), 0)
+                            volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat()
+                        }.onFailure { message = "Use your phone's volume buttons to adjust sound." }
+                    },
+                    valueRange = 0f..maximum.toFloat(),
+                    steps = (maximum - 1).coerceAtLeast(0),
+                    colors = SliderDefaults.colors(thumbColor = Mint, activeTrackColor = Mint, inactiveTrackColor = Background)
+                )
+                OutlinedButton(
+                    onClick = {
+                        runCatching { context.startActivity(Intent(Settings.ACTION_SOUND_SETTINGS)) }
+                            .onFailure { message = "Sound settings aren't available on this phone." }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = CircleShape
+                ) {
+                    Icon(Icons.Default.Tune, null, Modifier.size(18.dp))
+                    Text("  Open phone sound settings")
+                }
+            }
+
+            Row(
+                Modifier.fillMaxWidth().glass(14).padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.Storage, null, tint = Lavender, modifier = Modifier.size(18.dp))
+                Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Smart audio cache", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "${AudioCacheManager.formatCacheSize(playback.audioCacheBytes)} / 120 MB saved for instant replay",
+                        color = Muted,
+                        fontSize = 11.sp
+                    )
+                }
+                TextButton(
+                    onClick = { vm.clearAudioCache() },
+                    enabled = playback.audioCacheBytes > 0L
+                ) {
+                    Text("Clear", color = if (playback.audioCacheBytes > 0L) Rose else Muted, fontSize = 12.sp)
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Playback account", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text("If a stream requires an account, sign in to YouTube on this phone. Your session stays on this device.", color = Muted, fontSize = 12.sp)
+                OutlinedButton(onClick = { youtubeLogin = true }, modifier = Modifier.fillMaxWidth(), shape = CircleShape) {
+                    Text("Sign in to YouTube")
+                }
             }
             message?.let { Text(it, color = Rose, fontSize = 12.sp) }
         }
+    }
+}
+
+@Composable private fun EqBandVerticalControl(
+    label: String,
+    valueNormalized: Float,
+    dbLabel: String,
+    modifier: Modifier = Modifier,
+    onChange: (Float) -> Unit
+) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            dbLabel,
+            color = if (kotlin.math.abs(valueNormalized) > 0.04f) Mint else Muted,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
+        )
+        Box(
+            Modifier
+                .width(42.dp)
+                .height(118.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Background.copy(alpha = .7f))
+                .border(.8.dp, Color.White.copy(alpha = .08f), RoundedCornerShape(14.dp))
+                .pointerInput(Unit) {
+                    detectTapGestures { offset ->
+                        val h = size.height.toFloat().coerceAtLeast(1f)
+                        val fraction = 1f - (offset.y / h).coerceIn(0f, 1f)
+                        onChange((fraction * 2f - 1f).coerceIn(-1f, 1f))
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectVerticalDragGestures { change, _ ->
+                        change.consume()
+                        val h = size.height.toFloat().coerceAtLeast(1f)
+                        val fraction = 1f - (change.position.y / h).coerceIn(0f, 1f)
+                        onChange((fraction * 2f - 1f).coerceIn(-1f, 1f))
+                    }
+                }
+                .padding(vertical = 10.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val centerX = size.width / 2f
+                val trackTop = 4f
+                val trackBottom = size.height - 4f
+                val trackHeight = (trackBottom - trackTop).coerceAtLeast(1f)
+                val centerY = trackTop + trackHeight / 2f
+                drawLine(
+                    color = Color.White.copy(alpha = .14f),
+                    start = Offset(centerX, trackTop),
+                    end = Offset(centerX, trackBottom),
+                    strokeWidth = 6f,
+                    cap = StrokeCap.Round
+                )
+                val fraction = ((valueNormalized.coerceIn(-1f, 1f) + 1f) / 2f)
+                val thumbY = trackBottom - fraction * trackHeight
+                drawLine(
+                    brush = Brush.verticalGradient(listOf(Lavender, Mint)),
+                    start = Offset(centerX, centerY),
+                    end = Offset(centerX, thumbY),
+                    strokeWidth = 8f,
+                    cap = StrokeCap.Round
+                )
+                drawCircle(
+                    color = if (kotlin.math.abs(valueNormalized) > 0.04f) Mint else Lavender,
+                    radius = 11f,
+                    center = Offset(centerX, thumbY)
+                )
+            }
+        }
+        Text(label, color = Muted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Clip)
     }
 }
 
@@ -3787,6 +4105,43 @@ private fun Modifier.glass(radius: Int = 20): Modifier = clip(RoundedCornerShape
                 val codecName = pb.audioMime.substringAfter('/').uppercase().ifBlank { "AUDIO" }
                 val channelLabel = if (pb.isSurround) "Surround" else if (state.audioQuality == AudioQualityPreset.STUDIO) "32-bit Float" else "Stereo"
                 Text("Now streaming: $codecName · ${pb.bitrateKbps} kbps · $channelLabel", color = Lavender, fontSize = 12.sp)
+            }
+            HorizontalDivider(color = Color.White.copy(alpha = .08f))
+            var openSoundSheet by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) { vm.refreshAudioCache() }
+            if (openSoundSheet) SoundControlsSheet(state = state, playback = pb, vm = vm) { openSoundSheet = false }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Equalizer & Speed", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "${pb.eqPreset.label} · ${pb.speedMode.shortLabel} · Bass ${(pb.bassBoostStrength * 100f).toInt()}%",
+                        color = Muted,
+                        fontSize = 11.sp
+                    )
+                }
+                OutlinedButton(
+                    onClick = { openSoundSheet = true },
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text("Customize", fontSize = 12.sp, color = Lavender)
+                }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Smart audio cache", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "${AudioCacheManager.formatCacheSize(pb.audioCacheBytes)} / 120 MB",
+                        color = Muted,
+                        fontSize = 11.sp
+                    )
+                }
+                TextButton(
+                    onClick = { vm.clearAudioCache() },
+                    enabled = pb.audioCacheBytes > 0L
+                ) {
+                    Text("Clear", fontSize = 12.sp, color = if (pb.audioCacheBytes > 0L) Rose else Muted)
+                }
             }
         }
         Text("Playback uses audio-only streams with artwork and lyrics. Restores your last song and position on reopen.", color = Muted, fontSize = 14.sp)

@@ -1,6 +1,7 @@
 package com.together.music.data
 
 import android.content.Context
+import android.util.Log
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
@@ -209,7 +210,11 @@ interface ConnectionRepository {
     )
 
     suspend fun addQueueItem(track: MusicTrack)
+    suspend fun addQueueItems(tracks: List<MusicTrack>)
+    suspend fun addQueueItemFirst(track: MusicTrack)
+    suspend fun moveQueueItemToFront(itemId: String)
     suspend fun removeQueueItem(itemId: String)
+    suspend fun clearQueue()
     suspend fun playQueueItem(item: SharedQueueItem, commandId: String)
     suspend fun sendSessionInvite(trackTitle: String = "")
     suspend fun respondToInvite(accept: Boolean)
@@ -288,7 +293,11 @@ class UnconfiguredConnectionRepository : ConnectionRepository {
         isPlaying: Boolean, positionMs: Long, commandId: String
     ) = Unit
     override suspend fun addQueueItem(track: MusicTrack) = Unit
+    override suspend fun addQueueItems(tracks: List<MusicTrack>) = Unit
+    override suspend fun addQueueItemFirst(track: MusicTrack) = Unit
+    override suspend fun moveQueueItemToFront(itemId: String) = Unit
     override suspend fun removeQueueItem(itemId: String) = Unit
+    override suspend fun clearQueue() = Unit
     override suspend fun playQueueItem(item: SharedQueueItem, commandId: String) = Unit
     override suspend fun sendSessionInvite(trackTitle: String) = Unit
     override suspend fun respondToInvite(accept: Boolean) = Unit
@@ -624,7 +633,7 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
                         addedByName = child.child("addedByName").getValue(String::class.java).orEmpty(),
                         addedAt = child.child("addedAt").getValue(Long::class.java) ?: 0L
                     )
-                }.sortedBy { it.addedAt }
+                }.sortedWith(compareBy<SharedQueueItem>({ it.addedAt }, { it.itemId }))
                 _sharedQueue.value = items
             }
             override fun onCancelled(error: DatabaseError) = Unit
@@ -1219,13 +1228,54 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
     }
 
     override suspend fun addQueueItem(track: MusicTrack) {
+        addQueueItems(listOf(track))
+    }
+
+    override suspend fun addQueueItems(tracks: List<MusicTrack>) {
         val pairId = activePairId ?: return
         val uid = activeUid ?: return
         val db = database ?: return
-        if (_sharedQueue.value.any { it.videoId == track.videoId }) return
+        val existing = _sharedQueue.value
+        val seen = existing.mapTo(HashSet()) { it.videoId }
+        val filtered = tracks.filter { it.videoId.length == 11 && seen.add(it.videoId) }.take(25)
+        if (filtered.isEmpty()) return
+        val queueRef = db.getReference("pairs").child(pairId).child("queue")
+        val myName = (_state.value.authUser?.displayName ?: "Partner").take(60)
+        val estimatedNow = System.currentTimeMillis() + _serverTimeOffsetMs.value
+        val baseAt = maxOf(estimatedNow, (existing.maxOfOrNull { it.addedAt } ?: 0L) + 1L)
+        val updates = HashMap<String, Any>(filtered.size)
+        filtered.forEachIndexed { idx, track ->
+            val itemId = queueRef.push().key ?: UUID.randomUUID().toString()
+            updates[itemId] = mapOf(
+                "itemId" to itemId,
+                "videoId" to track.videoId,
+                "title" to track.title.take(200),
+                "channel" to track.channel.take(120),
+                "thumbnailUrl" to track.thumbnail.take(512),
+                "addedBy" to uid,
+                "addedByName" to myName,
+                "addedAt" to (baseAt + idx)
+            )
+        }
+        runCatching { queueRef.updateChildren(updates).await() }
+            .onFailure { e -> Log.w("TogetherPair", "addQueueItems failed: ${e.message}") }
+    }
+
+    override suspend fun addQueueItemFirst(track: MusicTrack) {
+        val pairId = activePairId ?: return
+        val uid = activeUid ?: return
+        val db = database ?: return
+        val existing = _sharedQueue.value
+        val already = existing.firstOrNull { it.videoId == track.videoId }
+        if (already != null) {
+            moveQueueItemToFront(already.itemId)
+            return
+        }
+        if (track.videoId.length != 11) return
         val queueRef = db.getReference("pairs").child(pairId).child("queue")
         val itemId = queueRef.push().key ?: UUID.randomUUID().toString()
-        val myName = _state.value.authUser?.displayName ?: "Partner"
+        val myName = (_state.value.authUser?.displayName ?: "Partner").take(60)
+        val frontAt = ((existing.minOfOrNull { it.addedAt } ?: (System.currentTimeMillis() + _serverTimeOffsetMs.value)) - 1000L).coerceAtLeast(1L)
         val payload = mapOf(
             "itemId" to itemId,
             "videoId" to track.videoId,
@@ -1233,22 +1283,46 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
             "channel" to track.channel.take(120),
             "thumbnailUrl" to track.thumbnail.take(512),
             "addedBy" to uid,
-            "addedByName" to myName.take(60),
-            "addedAt" to ServerValue.TIMESTAMP
+            "addedByName" to myName,
+            "addedAt" to frontAt
         )
-        queueRef.child(itemId).setValue(payload).await()
+        runCatching { queueRef.child(itemId).setValue(payload).await() }
+            .onFailure { e -> Log.w("TogetherPair", "addQueueItemFirst failed: ${e.message}") }
+    }
+
+    override suspend fun moveQueueItemToFront(itemId: String) {
+        val pairId = activePairId ?: return
+        val db = database ?: return
+        val existing = _sharedQueue.value
+        if (existing.none { it.itemId == itemId }) return
+        val frontAt = ((existing.minOfOrNull { it.addedAt } ?: (System.currentTimeMillis() + _serverTimeOffsetMs.value)) - 1000L).coerceAtLeast(1L)
+        runCatching {
+            db.getReference("pairs").child(pairId).child("queue").child(itemId).child("addedAt").setValue(frontAt).await()
+        }.onFailure { e -> Log.w("TogetherPair", "moveQueueItemToFront failed: ${e.message}") }
     }
 
     override suspend fun removeQueueItem(itemId: String) {
         val pairId = activePairId ?: return
         val db = database ?: return
-        db.getReference("pairs").child(pairId).child("queue").child(itemId).removeValue().await()
+        runCatching {
+            db.getReference("pairs").child(pairId).child("queue").child(itemId).removeValue().await()
+        }.onFailure { e -> Log.w("TogetherPair", "removeQueueItem failed: ${e.message}") }
+    }
+
+    override suspend fun clearQueue() {
+        val pairId = activePairId ?: return
+        val db = database ?: return
+        runCatching {
+            db.getReference("pairs").child(pairId).child("queue").removeValue().await()
+        }.onFailure { e -> Log.w("TogetherPair", "clearQueue failed: ${e.message}") }
     }
 
     override suspend fun playQueueItem(item: SharedQueueItem, commandId: String) {
         val pairId = activePairId ?: return
         val db = database ?: return
-        db.getReference("pairs").child(pairId).child("queue").child(item.itemId).removeValue().await()
+        runCatching {
+            db.getReference("pairs").child(pairId).child("queue").child(item.itemId).removeValue().await()
+        }.onFailure { e -> Log.w("TogetherPair", "playQueueItem remove failed: ${e.message}") }
         publishPlayback(
             videoId = item.videoId,
             title = item.title,

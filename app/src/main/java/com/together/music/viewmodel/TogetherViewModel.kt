@@ -13,10 +13,13 @@ import com.together.music.InviteNotifier
 import com.together.music.data.*
 import com.together.music.playback.AudioChannelMode
 import com.together.music.playback.AudioQualityPreset
+import com.together.music.playback.EqPreset
 import com.together.music.playback.PlaybackEngine
 import com.together.music.playback.PlaybackSnapshot
+import com.together.music.playback.PlaybackSpeedMode
 import com.together.music.playback.PlaybackState
 import com.together.music.playback.PlaybackSynchronizer
+import com.together.music.playback.QueueMath
 import com.together.music.playback.decodeSavedQueue
 import com.together.music.playback.decodeSavedTrack
 import com.together.music.playback.encodeTrackJson
@@ -170,6 +173,7 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     private var radioJob: Job? = null
     private var updateJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var noticeJob: Job? = null
     private var duoSecondsAccum = 0
     private val mixCache = LinkedHashMap<String, Pair<Long, List<MusicTrack>>>()
     private var currentSyncState = PlaybackState()
@@ -431,10 +435,10 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(
                     current = incomingTrack,
                     history = it.history + listOfNotNull(it.current),
-                    syncNotice = "$partnerName selected ${incomingTrack.title}",
                     playerOpenSignal = if (record.isPlaying) it.playerOpenSignal + 1 else it.playerOpenSignal
                 )
             }
+            showNotice("$partnerName selected ${incomingTrack.title}")
             if (record.isPlaying) {
                 PlaybackEngine.loadAndPlay(getApplication(), incomingTrack, startSec = expectedSec, fromSync = true)
             } else {
@@ -449,16 +453,16 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         if (record.isPlaying && !snap.isPlaying) {
             mutable.update {
                 it.copy(
-                    syncNotice = "$partnerName resumed playback",
                     playerOpenSignal = it.playerOpenSignal + 1
                 )
             }
+            showNotice("$partnerName resumed playback")
             if (PlaybackSynchronizer.shouldCorrect(localMs, expectedMs)) {
                 PlaybackEngine.seekTo(expectedSec, fromSync = true)
             }
             PlaybackEngine.play(fromSync = true)
         } else if (!record.isPlaying && snap.isPlaying) {
-            mutable.update { it.copy(syncNotice = "$partnerName paused playback") }
+            showNotice("$partnerName paused playback")
             PlaybackEngine.pauseFromSync()
             if (PlaybackSynchronizer.shouldCorrect(localMs, expectedMs)) {
                 PlaybackEngine.seekTo(expectedSec, fromSync = true)
@@ -546,6 +550,15 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshConnections() { viewModelScope.launch { connections.refresh() } }
     fun unlinkPair() { viewModelScope.launch { connections.unlinkPair() } }
 
+    private fun showNotice(message: String, durationMs: Long = 3600L) {
+        noticeJob?.cancel()
+        mutable.update { it.copy(syncNotice = message) }
+        noticeJob = viewModelScope.launch {
+            delay(durationMs)
+            mutable.update { cur -> if (cur.syncNotice == message) cur.copy(syncNotice = null) else cur }
+        }
+    }
+
     fun sendSessionInvite() {
         val partner = state.value.connection.connectedUser
         val title = state.value.current?.title.orEmpty()
@@ -556,7 +569,7 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
                 partner.online -> "Calling ${partner.nickname}…"
                 else -> "Call queued for ${partner.nickname} when their phone checks in."
             }
-            mutable.update { it.copy(syncNotice = note) }
+            showNotice(note)
         }
     }
 
@@ -572,9 +585,7 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             val saved = connections.toggleSharedFavorite(track)
-            mutable.update {
-                it.copy(syncNotice = if (saved) "Saved to Our Favorites ♡" else "Removed from Our Favorites")
-            }
+            showNotice(if (saved) "Saved to Our Favorites ♡" else "Removed from Our Favorites")
         }
     }
 
@@ -590,9 +601,7 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             mutable.update { it.copy(playbackPlaylistId = null) }
             play(head, playlistId = null, autoSuggestUpNext = false)
             if (rest.isNotEmpty()) {
-                viewModelScope.launch {
-                    rest.take(15).forEach { connections.addQueueItem(it) }
-                }
+                viewModelScope.launch { connections.addQueueItems(rest.take(15)) }
             }
         } else {
             mutable.update { it.copy(queue = rest, playbackPlaylistId = null) }
@@ -626,11 +635,13 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (afterCurrentSong) {
-            mutable.update { it.copy(sleepAfterCurrentSong = true, sleepTimerRemainingSec = 0, syncNotice = "Stops after this song") }
+            mutable.update { it.copy(sleepAfterCurrentSong = true, sleepTimerRemainingSec = 0) }
+            showNotice("Stops after this song")
             return
         }
         val totalSec = minutes * 60
-        mutable.update { it.copy(sleepAfterCurrentSong = false, sleepTimerRemainingSec = totalSec, syncNotice = "Sleep timer set for ${minutes}m") }
+        mutable.update { it.copy(sleepAfterCurrentSong = false, sleepTimerRemainingSec = totalSec) }
+        showNotice("Sleep timer set for ${minutes}m")
         sleepTimerJob = viewModelScope.launch {
             var remaining = totalSec
             while (remaining > 0 && isActive) {
@@ -767,6 +778,36 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleLowDataPlayback() {
         val nextPreset = if (state.value.lowDataPlayback) AudioQualityPreset.STUDIO else AudioQualityPreset.SAVER
         setAudioQuality(nextPreset)
+    }
+
+    fun setSpeedMode(mode: PlaybackSpeedMode) {
+        PlaybackEngine.setSpeedMode(mode)
+        showNotice(mode.label)
+    }
+
+    fun setEqPreset(preset: EqPreset) {
+        PlaybackEngine.setEqPreset(preset)
+        showNotice("EQ: ${preset.label}")
+    }
+
+    fun setEqBand(bandIndex: Int, levelNormalized: Float) {
+        PlaybackEngine.setEqBand(bandIndex, levelNormalized)
+    }
+
+    fun setBassBoost(strengthNormalized: Float) {
+        PlaybackEngine.setBassBoost(strengthNormalized)
+    }
+
+    fun resetAudioFx() {
+        PlaybackEngine.resetAudioFx()
+        showNotice("Sound reset to flat")
+    }
+
+    fun refreshAudioCache() = PlaybackEngine.refreshAudioCacheSize()
+
+    fun clearAudioCache() {
+        PlaybackEngine.clearAudioCache()
+        showNotice("Audio cache cleared")
     }
 
     fun persistPlaybackState() {
@@ -1024,7 +1065,7 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (state.value.connection.paired) {
             viewModelScope.launch {
-                remaining.forEach { connections.addQueueItem(it) }
+                connections.addQueueItems(remaining.take(20))
             }
         } else {
             mutable.update { current ->
@@ -1043,16 +1084,18 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (state.value.connection.paired) {
-            viewModelScope.launch { batch.forEach { connections.addQueueItem(it) } }
+            viewModelScope.launch {
+                connections.addQueueItems(batch)
+                showNotice("Added ${batch.size} songs to queue")
+            }
             return
         }
         mutable.update { current ->
-            val seen = current.queue.mapTo(HashSet()) { it.videoId }
-            val additions = batch.filter { seen.add(it.videoId) }
-            current.copy(queue = additions + current.queue)
+            current.copy(queue = QueueMath.appendAllFifo(current.queue, batch))
         }
         syncQueueAvailability()
         persistPlaybackCheckpoint()
+        showNotice("Added ${batch.size} songs to queue")
     }
 
     private suspend fun search(more: Boolean) {
@@ -1217,15 +1260,92 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (state.value.connection.paired) {
-            viewModelScope.launch { connections.addQueueItem(track) }
+            viewModelScope.launch {
+                connections.addQueueItem(track)
+                showNotice("Added to shared queue")
+            }
             return
         }
         mutable.update { current ->
-            if (current.queue.any { it.videoId == track.videoId }) current
-            else current.copy(queue = listOf(track) + current.queue)
+            current.copy(queue = QueueMath.appendFifo(current.queue, track))
         }
         syncQueueAvailability()
         persistPlaybackCheckpoint()
+        showNotice("Added to queue")
+    }
+
+    fun playNext(track: MusicTrack) {
+        if (state.value.current == null) {
+            play(track)
+            return
+        }
+        if (state.value.connection.paired) {
+            viewModelScope.launch {
+                connections.addQueueItemFirst(track)
+                showNotice("Playing next")
+            }
+            return
+        }
+        mutable.update { current ->
+            current.copy(queue = QueueMath.insertNext(current.queue, track))
+        }
+        syncQueueAvailability()
+        persistPlaybackCheckpoint()
+        showNotice("Playing next")
+    }
+
+    fun moveQueueItemNext(itemIdOrVideoId: String) {
+        if (state.value.connection.paired) {
+            viewModelScope.launch {
+                connections.moveQueueItemToFront(itemIdOrVideoId)
+                showNotice("Moved to next")
+            }
+            return
+        }
+        mutable.update { current ->
+            current.copy(queue = QueueMath.moveToFront(current.queue, itemIdOrVideoId))
+        }
+        syncQueueAvailability()
+        persistPlaybackCheckpoint()
+    }
+
+    fun clearQueue() {
+        if (state.value.connection.paired) {
+            viewModelScope.launch {
+                connections.clearQueue()
+                showNotice("Shared queue cleared")
+            }
+            return
+        }
+        mutable.update { it.copy(queue = emptyList()) }
+        syncQueueAvailability()
+        persistPlaybackCheckpoint()
+        showNotice("Queue cleared")
+    }
+
+    fun suggestUpNextToQueue() {
+        val seed = state.value.current ?: return
+        if (state.value.connection.paired) {
+            viewModelScope.launch {
+                val exclude = buildSet {
+                    add(seed.videoId)
+                    state.value.sharedQueue.forEach { add(it.videoId) }
+                    state.value.history.takeLast(12).forEach { add(it.videoId) }
+                }
+                val suggestions = runCatching {
+                    repository.fetchUpNextRadio(seed, excludeVideoIds = exclude, userAffinityQueries = state.value.searchHistory.take(2))
+                }.getOrDefault(emptyList()).take(10)
+                if (suggestions.isNotEmpty()) {
+                    connections.addQueueItems(suggestions)
+                    showNotice("Added ${suggestions.size} suggestions")
+                } else {
+                    showNotice("No fresh suggestions found right now")
+                }
+            }
+        } else {
+            loadAutoUpNext(seed, clearExisting = false)
+            showNotice("Adding Up Next suggestions…")
+        }
     }
 
     fun removeFromQueue(itemIdOrVideoId: String) {
@@ -1247,9 +1367,10 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             else {
                 val track = current.queue[index]
                 selected = track
+                val remaining = current.queue.filterIndexed { i, _ -> i != index }
                 current.copy(
                     current = track,
-                    queue = current.queue.drop(index + 1),
+                    queue = remaining,
                     history = current.history + listOfNotNull(current.current),
                     syncNotice = null
                 )
@@ -1276,9 +1397,15 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         PlaybackEngine.loadAndPlay(getApplication(), track)
+        persistPlaybackCheckpoint(0f)
         val cmdId = UUID.randomUUID().toString()
         lastLocalCommandId = cmdId
-        viewModelScope.launch { connections.playQueueItem(item, cmdId) }
+        viewModelScope.launch {
+            connections.playQueueItem(item, cmdId)
+            if (state.value.connection.paired && state.value.connection.connectedUser?.online == true) {
+                connections.incrementPairStats(addMinutes = 0L, addSongs = 1L)
+            }
+        }
         reportActivity("listening", title = track.title, videoId = track.videoId)
         syncQueueAvailability()
     }
@@ -1308,17 +1435,22 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     fun next() {
         val currentState = state.value
         if (currentState.connection.paired && currentState.sharedQueue.isNotEmpty()) {
-            playQueuedItem(currentState.sharedQueue.first())
-            return
+            val picked = QueueMath.pickNextSharedItem(currentState.sharedQueue, currentState.shuffle)
+            if (picked != null) {
+                playQueuedItem(picked)
+                return
+            }
         }
         var nextTrack: MusicTrack? = null
         mutable.update { state ->
             if (!state.connection.paired && state.queue.isNotEmpty()) {
-                val queued = state.queue.first()
+                val pickedIdx = QueueMath.pickNextLocalIndex(state.queue, state.shuffle) ?: 0
+                val queued = state.queue[pickedIdx]
+                val remaining = if (pickedIdx == 0) state.queue.drop(1) else state.queue.filterIndexed { i, _ -> i != pickedIdx }
                 nextTrack = queued
                 state.copy(
                     current = queued,
-                    queue = state.queue.drop(1),
+                    queue = remaining,
                     history = state.history + listOfNotNull(state.current)
                 )
             } else {
