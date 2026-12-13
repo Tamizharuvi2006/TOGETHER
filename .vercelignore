@@ -1,5 +1,22 @@
-# Only upload the static website when deploying this Android repository.
-/*
-!/website/
-!/vercel.json
-!/.vercelignore
+# Exclude non-web source without excluding files inside the output directory.
+# Vercel also applies these patterns when collecting the website output.
+app/
+functions/
+gradle/
+.gradle/
+.kotlin/
+.idea/
+.vscode/
+pookie-website/
+docs/
+captures/
+releases/
+node_modules/
+local.properties
+**/google-services.json
+.env*
+*.apk
+*.aab
+*.jks
+*.keystore
+*.tar
