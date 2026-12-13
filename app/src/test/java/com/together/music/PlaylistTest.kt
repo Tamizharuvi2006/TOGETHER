@@ -1,6 +1,7 @@
 package com.together.music
 
 import com.together.music.data.*
+import com.together.music.viewmodel.RepeatMode
 import com.together.music.viewmodel.UiState
 import org.junit.Assert.*
 import org.junit.Test
@@ -36,4 +37,12 @@ class PlaylistTest {
     }
     @Test(expected = IllegalArgumentException::class) fun blankPlaylistNameIsRejected() { createPlaylist(emptyList(), "id", "   ") }
     @Test(expected = IllegalArgumentException::class) fun savingToMissingPlaylistIsRejected() { addToPlaylist(emptyList(), "gone", song) }
+    @Test fun shuffleAndRepeatAllEnableNextAtEndOfPlaylist() {
+        val lists = listOf(Playlist("one", "One", listOf(song, other)))
+        val atEnd = UiState(playlists = lists, playbackPlaylistId = "one", current = other)
+        assertFalse(atEnd.hasNextTrack)
+        assertTrue(atEnd.copy(repeatMode = RepeatMode.ALL).hasNextTrack)
+        assertTrue(atEnd.copy(shuffle = true).hasNextTrack)
+        assertTrue(UiState(current = song, queue = listOf(other)).hasNextTrack)
+    }
 }

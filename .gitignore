@@ -17,3 +17,8 @@ key.properties
 signing.properties
 .env
 .env.*
+
+# JVM crash reports generated during local builds
+hs_err_pid*.log
+functions/node_modules/
+releases/

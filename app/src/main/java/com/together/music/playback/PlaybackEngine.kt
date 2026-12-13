@@ -1,0 +1,591 @@
+package com.together.music.playback
+
+import android.content.Context
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.together.music.data.MusicRepository
+import com.together.music.data.MusicTrack
+import com.together.music.data.TogetherConnectionHub
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import okhttp3.OkHttpClient
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+data class DeviceAudioCapabilities(
+    val spatialAvailable: Boolean = false,
+    val spatialEnabled: Boolean = false,
+    val dolbyHardwareSupported: Boolean = false,
+    val floatPcmSupported: Boolean = true
+)
+
+data class PlaybackSnapshot(
+    val track: MusicTrack? = null, val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false, val positionSec: Float = 0f,
+    val durationSec: Float = 0f, val error: String? = null,
+    val autoplayBlocked: Boolean = false, val ready: Boolean = false,
+    val hasNext: Boolean = false, val hasPrevious: Boolean = false,
+    val audioMime: String = "",
+    val bitrateKbps: Int = 0,
+    val audioSessionId: Int = 0,
+    val isSurround: Boolean = false,
+    val qualityPreset: AudioQualityPreset = AudioQualityPreset.STUDIO,
+    val dolbyEnabled: Boolean = true,
+    val channelMode: AudioChannelMode = AudioChannelMode.BOTH,
+    val headphonesConnected: Boolean = false,
+    val videoTrackCount: Int = 0
+)
+
+@androidx.annotation.OptIn(UnstableApi::class)
+object PlaybackEngine {
+    private val handler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val resolver = StreamResolver()
+    private val channelProcessor = ChannelBalanceProcessor()
+    private val streamHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+    private val _snapshot = MutableStateFlow(PlaybackSnapshot())
+    val snapshot = _snapshot.asStateFlow()
+    var nativePlayer: ExoPlayer? = null
+        private set
+    private var appContext: Context? = null
+    private var deviceCallbackRegistered = false
+    private var resolving: Job? = null
+    private var detachedRadioJob: Job? = null
+    private var generation = 0L
+    private var wantsPlay = false
+    private var foreground = true
+    private var connectTabVisible = false
+    private var keepPlayingOnClose = true
+    private var lowData = false
+    private var qualityPreset = AudioQualityPreset.STUDIO
+    private var dolbyEnabled = true
+    private var pendingPosition = 0f
+    private var recoveryCount = 0
+    private var currentTier = 0
+    private var bgQueue: List<MusicTrack> = emptyList()
+    private var bgHistory: List<MusicTrack> = emptyList()
+    private var bgRepeatOne = false
+    private var tickCounter = 0
+    private var nextHandler: (() -> Unit)? = null
+    private var previousHandler: (() -> Unit)? = null
+    private var endedHandler: (() -> Unit)? = null
+    private var metadataHandler: ((String, String, String) -> Unit)? = null
+    private var localStateHandler: ((Boolean, Long) -> Unit)? = null
+    private val ticker = object : Runnable {
+        override fun run() {
+            nativePlayer?.let { p ->
+                if (p.mediaItemCount > 0 && resolving?.isActive != true) {
+                    val posSec = p.currentPosition.coerceAtLeast(0) / 1000f
+                    _snapshot.update {
+                        it.copy(
+                            positionSec = posSec,
+                            durationSec = p.duration.takeIf { d -> d > 0 }?.div(1000f) ?: it.durationSec,
+                            videoTrackCount = p.currentTracks.groups.count { g -> g.type == C.TRACK_TYPE_VIDEO }
+                        )
+                    }
+                    if (nextHandler == null && _snapshot.value.isPlaying && ++tickCounter % 4 == 0) {
+                        saveBackgroundCheckpoint()
+                    }
+                }
+                handler.postDelayed(this, 500)
+            }
+        }
+    }
+    private fun buildAudioAttributes(enableSpatial: Boolean): AudioAttributes =
+        AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .setSpatializationBehavior(
+                if (enableSpatial) C.SPATIALIZATION_BEHAVIOR_AUTO else C.SPATIALIZATION_BEHAVIOR_NEVER
+            )
+            .build()
+
+    fun detectAudioCapabilities(context: Context): DeviceAudioCapabilities {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return DeviceAudioCapabilities()
+        val spatialAvail = if (Build.VERSION.SDK_INT >= 32) {
+            runCatching { am.spatializer.isAvailable }.getOrDefault(false)
+        } else false
+        val spatialEnabled = if (Build.VERSION.SDK_INT >= 32) {
+            runCatching { am.spatializer.isEnabled }.getOrDefault(false)
+        } else false
+        val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList() }.getOrDefault(emptyList())
+        val dolbyHw = outputs.any { dev ->
+            dev.encodings.any { enc ->
+                enc == AudioFormat.ENCODING_AC3 ||
+                    enc == AudioFormat.ENCODING_E_AC3 ||
+                    enc == AudioFormat.ENCODING_DOLBY_TRUEHD ||
+                    (Build.VERSION.SDK_INT >= 28 && enc == AudioFormat.ENCODING_E_AC3_JOC)
+            }
+        }
+        val floatPcm = outputs.any { dev -> dev.encodings.any { it == AudioFormat.ENCODING_PCM_FLOAT } } || Build.VERSION.SDK_INT >= 26
+        return DeviceAudioCapabilities(
+            spatialAvailable = spatialAvail,
+            spatialEnabled = spatialEnabled,
+            dolbyHardwareSupported = dolbyHw || spatialAvail,
+            floatPcmSupported = floatPcm
+        )
+    }
+
+    fun detectHeadphonesConnected(context: Context): Boolean {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList() }.getOrDefault(emptyList())
+        return outputs.any { dev ->
+            dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                (Build.VERSION.SDK_INT >= 31 && (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET || dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+        }
+    }
+
+    fun refreshHeadphoneStatus(context: Context) {
+        val connected = detectHeadphonesConnected(context)
+        _snapshot.update { it.copy(headphonesConnected = connected) }
+    }
+
+    fun setChannelMode(mode: AudioChannelMode) {
+        channelProcessor.mode = mode
+        _snapshot.update { it.copy(channelMode = mode) }
+    }
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+        val prefs = appContext?.getSharedPreferences("together_session_cache", Context.MODE_PRIVATE)
+        if (prefs != null) {
+            keepPlayingOnClose = prefs.getBoolean("keep_playing_on_close", true)
+        }
+        val hp = detectHeadphonesConnected(context)
+        _snapshot.update { it.copy(headphonesConnected = hp, channelMode = channelProcessor.mode) }
+        if (!deviceCallbackRegistered) {
+            deviceCallbackRegistered = true
+            runCatching {
+                val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.registerAudioDeviceCallback(object : AudioDeviceCallback() {
+                    override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                        appContext?.let { refreshHeadphoneStatus(it) }
+                    }
+                    override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                        appContext?.let { refreshHeadphoneStatus(it) }
+                    }
+                }, handler)
+            }
+        }
+        if (nativePlayer != null) return
+        val renderersFactory = object : DefaultRenderersFactory(context.applicationContext) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(qualityPreset == AudioQualityPreset.STUDIO)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf(channelProcessor))
+                .build()
+        }
+        nativePlayer = ExoPlayer.Builder(context.applicationContext, renderersFactory)
+            .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(35000, 120000, 1200, 3000).build())
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .build().apply {
+                setAudioAttributes(buildAudioAttributes(dolbyEnabled), true)
+                trackSelectionParameters = trackSelectionParameters.buildUpon()
+                    .setMaxAudioChannelCount(8)
+                    .setMaxAudioBitrate(Int.MAX_VALUE)
+                    .build()
+                setHandleAudioBecomingNoisy(true)
+                addListener(object : Player.Listener {
+                    override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                        _snapshot.update { it.copy(audioSessionId = audioSessionId) }
+                    }
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        _snapshot.update { it.copy(isPlaying = isPlaying) }
+                    }
+                    override fun onPlaybackStateChanged(state: Int) {
+                        _snapshot.update { it.copy(isBuffering = state == Player.STATE_BUFFERING,
+                            ready = state == Player.STATE_READY || state == Player.STATE_ENDED) }
+                        if (state == Player.STATE_ENDED) {
+                            val handler = endedHandler
+                            if (handler != null) {
+                                handler.invoke()
+                            } else if (bgRepeatOne) {
+                                seekTo(0f, fromSync = false)
+                                play()
+                            } else {
+                                performDetachedNext()
+                            }
+                        }
+                    }
+                    override fun onPlayerError(error: PlaybackException) {
+                        val track = _snapshot.value.track
+                        if (track != null && wantsPlay && recoveryCount < 2) {
+                            recoveryCount++
+                            val position = _snapshot.value.positionSec
+                            android.util.Log.i("TogetherPlayback", "Refreshing rejected stream attempt=$recoveryCount")
+                            prepare(track, position, true, firstTier = (currentTier + 1).coerceAtMost(2), resetRecovery = false)
+                            return
+                        }
+                        val message = when (error.errorCode) {
+                            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Connection interrupted. Check your internet and retry."
+                            else -> "This audio stream couldn't play. Tap Retry to request a fresh stream."
+                        }
+                        _snapshot.update { it.copy(isPlaying = false, isBuffering = false, error = message) }
+                    }
+                })
+                _snapshot.update { it.copy(audioSessionId = audioSessionId, qualityPreset = qualityPreset, dolbyEnabled = dolbyEnabled) }
+            }
+        handler.removeCallbacks(ticker)
+        handler.post(ticker)
+    }
+    fun setHandlers(onNext: () -> Unit, onPrevious: () -> Unit, onTrackEnded: () -> Unit,
+        onMetadata: (String, String, String) -> Unit, onLocalStateChanged: (Boolean, Long) -> Unit = { _, _ -> }) {
+        nextHandler = onNext; previousHandler = onPrevious; endedHandler = onTrackEnded
+        metadataHandler = onMetadata; localStateHandler = onLocalStateChanged
+    }
+    fun detachUiHandlers() {
+        nextHandler = null
+        previousHandler = null
+        endedHandler = null
+        metadataHandler = null
+        localStateHandler = null
+    }
+    fun syncQueueState(queue: List<MusicTrack>, history: List<MusicTrack>, repeatOne: Boolean) {
+        bgQueue = queue
+        bgHistory = history
+        bgRepeatOne = repeatOne
+        updateQueueAvailability(
+            hasNext = bgQueue.isNotEmpty() || bgRepeatOne,
+            hasPrevious = bgHistory.isNotEmpty()
+        )
+    }
+    fun detachedQueue(): List<MusicTrack> = bgQueue
+    fun detachedHistory(): List<MusicTrack> = bgHistory
+    fun setConnectTabVisible(visible: Boolean) { connectTabVisible = visible }
+    fun isConnectTabVisible(): Boolean = foreground && connectTabVisible
+    fun setKeepPlayingOnClose(enabled: Boolean) {
+        keepPlayingOnClose = enabled
+        appContext?.getSharedPreferences("together_session_cache", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("keep_playing_on_close", enabled)?.apply()
+    }
+    fun getKeepPlayingOnClose(): Boolean = keepPlayingOnClose
+    fun shouldKeepAliveOnTaskRemoved(): Boolean = PlaybackSynchronizer.shouldKeepAliveOnTaskRemoved(
+        keepPlayingOnClose = keepPlayingOnClose,
+        isPlaying = _snapshot.value.isPlaying,
+        isBuffering = _snapshot.value.isBuffering,
+        wantsPlay = wantsPlay
+    )
+    fun saveBackgroundCheckpoint(positionOverrideSec: Float? = null) {
+        val ctx = appContext ?: return
+        val snap = _snapshot.value
+        val cur = snap.track ?: return
+        val prefs = ctx.getSharedPreferences("together_session_cache", Context.MODE_PRIVATE)
+        val safePos = (positionOverrideSec ?: snap.positionSec).coerceAtLeast(0f)
+        val effectiveTrack = if (cur.durationSec <= 0 && snap.durationSec > 1f) {
+            cur.copy(durationSec = snap.durationSec.toInt())
+        } else cur
+        val editor = prefs.edit()
+            .putString("last_track_json", encodeTrackJson(effectiveTrack).toString())
+            .putFloat("last_pos_sec", safePos)
+        val paired = runCatching { TogetherConnectionHub.get(ctx).state.value.paired }.getOrDefault(false)
+        if (!paired) {
+            val arr = JSONArray()
+            bgQueue.take(15).forEach { arr.put(encodeTrackJson(it)) }
+            editor.putString("last_queue_json", arr.toString())
+        }
+        editor.apply()
+    }
+    fun updateQueueAvailability(hasNext: Boolean, hasPrevious: Boolean) { _snapshot.update { it.copy(hasNext = hasNext, hasPrevious = hasPrevious) } }
+    fun updateCurrentTrackMetadata(track: MusicTrack?) { if (track?.videoId == _snapshot.value.track?.videoId) _snapshot.update { it.copy(track = track) } }
+    fun setLowDataMode(enabled: Boolean) =
+        setQualityAndDolby(appContext, if (enabled) AudioQualityPreset.SAVER else AudioQualityPreset.STUDIO, dolbyEnabled)
+
+    fun setQualityAndDolby(context: Context?, preset: AudioQualityPreset, dolby: Boolean) {
+        val floatChanged = (qualityPreset == AudioQualityPreset.STUDIO) != (preset == AudioQualityPreset.STUDIO)
+        qualityPreset = preset
+        lowData = preset == AudioQualityPreset.SAVER
+        dolbyEnabled = dolby
+        _snapshot.update { it.copy(qualityPreset = preset, dolbyEnabled = dolby) }
+        nativePlayer?.setAudioAttributes(buildAudioAttributes(dolby), true)
+        if (floatChanged && nativePlayer != null && context != null) {
+            val wasPlaying = wantsPlay
+            val pos = _snapshot.value.positionSec
+            val track = _snapshot.value.track
+            nativePlayer?.release()
+            nativePlayer = null
+            init(context)
+            if (track != null && _snapshot.value.ready) {
+                prepare(track, pos, autoplay = wasPlaying)
+            }
+        }
+    }
+
+    fun restoreLastTrack(context: Context, track: MusicTrack, positionSec: Float) {
+        appContext = context.applicationContext
+        if (_snapshot.value.track == null) {
+            _snapshot.update {
+                it.copy(
+                    track = track,
+                    positionSec = positionSec.coerceAtLeast(0f),
+                    durationSec = track.durationSec.toFloat().coerceAtLeast(0f),
+                    isPlaying = false,
+                    isBuffering = false,
+                    ready = false,
+                    error = null,
+                    qualityPreset = qualityPreset,
+                    dolbyEnabled = dolbyEnabled
+                )
+            }
+        }
+    }
+    fun setPlayerVisibility(visible: Boolean) = Unit // Background audio playback continues regardless of player sheet visibility.
+    fun setLifecycleResumed(resumed: Boolean) {
+        foreground = resumed
+    }
+    fun loadAndPlay(context: Context, track: MusicTrack, startSec: Float = 0f, fromSync: Boolean = false) {
+        init(context)
+        PlaybackService.start(context)
+        if (_snapshot.value.track?.videoId == track.videoId && nativePlayer?.mediaItemCount != 0 && _snapshot.value.error == null) {
+            if (startSec > 0) seekTo(startSec, fromSync)
+            play(fromSync)
+            return
+        }
+        prepare(track, startSec, true)
+    }
+    fun cueTrack(context: Context, track: MusicTrack, positionSec: Float = 0f, fromSync: Boolean = true) {
+        init(context); prepare(track, positionSec, false)
+    }
+    private fun prepare(track: MusicTrack, position: Float, autoplay: Boolean, firstTier: Int = 0, resetRecovery: Boolean = true) {
+        if (resetRecovery) recoveryCount = 0
+        resolving?.cancel()
+        val token = ++generation
+        wantsPlay = autoplay; pendingPosition = position.coerceAtLeast(0f)
+        nativePlayer?.stop(); nativePlayer?.clearMediaItems()
+        _snapshot.update { it.copy(track = track, positionSec = pendingPosition, durationSec = track.durationSec.toFloat(),
+            isPlaying = false, isBuffering = true, ready = false, error = null, audioMime = "", bitrateKbps = 0, isSurround = false, videoTrackCount = 0) }
+        resolving = scope.launch {
+            try {
+                val result = resolver.resolve(track.videoId, qualityPreset = qualityPreset, preferDolby = dolbyEnabled, firstTier = firstTier)
+                ensureActive()
+                if (token != generation) return@launch
+                val factory = DefaultMediaSourceFactory(OkHttpDataSource.Factory(streamHttpClient).setUserAgent("Mozilla/5.0"))
+                val audio = factory.createMediaSource(MediaItem.Builder().setUri(result.audioUrl).setMimeType(result.audioMime).build())
+                currentTier = result.tier
+                if (result.title.isNotBlank()) metadataHandler?.invoke(track.videoId, result.title, result.artist)
+                _snapshot.update { it.copy(audioMime = result.audioMime, bitrateKbps = result.bitrateKbps, isSurround = result.isSurround, durationSec = result.duration.toFloat()) }
+                nativePlayer?.apply { setMediaSource(audio); seekTo((pendingPosition * 1000).toLong()); prepare(); playWhenReady = wantsPlay }
+                android.util.Log.i("TogetherPlayback", "mode=audio-only audioMime=${result.audioMime} kbps=${result.bitrateKbps} surround=${result.isSurround} videoSource=false")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (token == generation) {
+                    _snapshot.update { it.copy(isBuffering = false, isPlaying = false, error = if (e is StreamResolutionException) e.message else "Couldn't load the audio stream. Check your connection and retry.") }
+                    android.util.Log.w("TogetherPlayback", "Stream resolution failed: ${e.javaClass.simpleName}: ${e.message.orEmpty().replace(Regex("https?://\\S+"), "[url]").take(180)}")
+                }
+            }
+        }
+    }
+    fun play(fromSync: Boolean = false) {
+        wantsPlay = true
+        if (nativePlayer == null) { appContext?.let { init(it) } }
+        appContext?.let { PlaybackService.start(it) }
+        if ((_snapshot.value.error != null || nativePlayer?.mediaItemCount == 0) && _snapshot.value.track != null) {
+            _snapshot.value.track?.let { prepare(it, _snapshot.value.positionSec, true) }
+            return
+        }
+        nativePlayer?.play()
+    }
+    fun pause() { wantsPlay = false; nativePlayer?.pause() }
+    fun pauseFromSync() = pause()
+    fun togglePlayPause() { if (wantsPlay) pause() else play() }
+    fun playFromExternalControl() {
+        val posMs = (_snapshot.value.positionSec * 1000f).toLong().coerceAtLeast(0L)
+        play(fromSync = false)
+        notifyOrPublishExternalState(isPlaying = true, posMs = posMs)
+    }
+    fun pauseFromExternalControl() {
+        val posMs = (_snapshot.value.positionSec * 1000f).toLong().coerceAtLeast(0L)
+        pause()
+        saveBackgroundCheckpoint()
+        notifyOrPublishExternalState(isPlaying = false, posMs = posMs)
+    }
+    fun seekFromExternalControl(seconds: Float) {
+        seekTo(seconds, fromSync = false)
+        saveBackgroundCheckpoint(seconds)
+        notifyOrPublishExternalState(isPlaying = _snapshot.value.isPlaying, posMs = (seconds * 1000f).toLong().coerceAtLeast(0L))
+    }
+    private fun notifyOrPublishExternalState(isPlaying: Boolean, posMs: Long) {
+        val handler = localStateHandler
+        if (handler != null) {
+            handler.invoke(isPlaying, posMs)
+            return
+        }
+        val ctx = appContext ?: return
+        val track = _snapshot.value.track ?: return
+        val conn = TogetherConnectionHub.get(ctx)
+        if (conn.state.value.paired) {
+            scope.launch {
+                conn.publishPlayback(
+                    videoId = track.videoId,
+                    title = track.title,
+                    channel = track.channel,
+                    thumbnailUrl = track.thumbnail,
+                    isPlaying = isPlaying,
+                    positionMs = posMs,
+                    commandId = UUID.randomUUID().toString()
+                )
+            }
+        }
+    }
+    private fun performDetachedNext() {
+        val ctx = appContext ?: return
+        val cur = _snapshot.value.track
+        val transition = PlaybackSynchronizer.advanceNext(cur, bgQueue, bgHistory)
+        if (transition != null && transition.current != null) {
+            bgQueue = transition.queue
+            bgHistory = transition.history
+            loadAndPlay(ctx, transition.current, startSec = 0f, fromSync = false)
+            saveBackgroundCheckpoint(0f)
+            updateQueueAvailability(hasNext = bgQueue.isNotEmpty() || bgRepeatOne, hasPrevious = bgHistory.isNotEmpty())
+            val conn = TogetherConnectionHub.get(ctx)
+            if (conn.state.value.paired) {
+                scope.launch {
+                    conn.publishPlayback(
+                        videoId = transition.current.videoId,
+                        title = transition.current.title,
+                        channel = transition.current.channel,
+                        thumbnailUrl = transition.current.thumbnail,
+                        isPlaying = true,
+                        positionMs = 0L,
+                        commandId = UUID.randomUUID().toString()
+                    )
+                    conn.updateActivity("listening", title = transition.current.title, videoId = transition.current.videoId)
+                }
+            }
+            return
+        }
+        val seed = cur ?: return
+        detachedRadioJob?.cancel()
+        detachedRadioJob = scope.launch {
+            val suggestions = runCatching {
+                MusicRepository(ctx).fetchUpNextRadio(
+                    seedTrack = seed,
+                    excludeVideoIds = buildSet {
+                        add(seed.videoId)
+                        bgHistory.takeLast(12).forEach { add(it.videoId) }
+                    }
+                )
+            }.getOrDefault(emptyList())
+            val first = suggestions.firstOrNull() ?: return@launch
+            bgQueue = suggestions.drop(1).take(18)
+            bgHistory = (bgHistory + seed).takeLast(30)
+            loadAndPlay(ctx, first, startSec = 0f, fromSync = false)
+            saveBackgroundCheckpoint(0f)
+            updateQueueAvailability(hasNext = bgQueue.isNotEmpty() || bgRepeatOne, hasPrevious = bgHistory.isNotEmpty())
+        }
+    }
+    private fun performDetachedPrevious() {
+        val ctx = appContext ?: return
+        val transition = PlaybackSynchronizer.rewindPrevious(_snapshot.value.track, bgQueue, bgHistory) ?: return
+        val prev = transition.current ?: return
+        bgQueue = transition.queue
+        bgHistory = transition.history
+        loadAndPlay(ctx, prev, startSec = 0f, fromSync = false)
+        saveBackgroundCheckpoint(0f)
+        updateQueueAvailability(hasNext = bgQueue.isNotEmpty() || bgRepeatOne, hasPrevious = bgHistory.isNotEmpty())
+    }
+    fun seekTo(seconds: Float, fromSync: Boolean = false) {
+        pendingPosition = seconds.coerceAtLeast(0f)
+        nativePlayer?.seekTo((pendingPosition * 1000).toLong())
+        _snapshot.update { it.copy(positionSec = pendingPosition) }
+    }
+    fun skipNext() {
+        val custom = nextHandler
+        if (custom != null) custom.invoke() else performDetachedNext()
+    }
+    fun skipPrevious() {
+        if (_snapshot.value.positionSec > 4f) {
+            seekTo(0f)
+            saveBackgroundCheckpoint(0f)
+            return
+        }
+        val custom = previousHandler
+        if (custom != null) custom.invoke() else performDetachedPrevious()
+    }
+    fun stopFromService() {
+        detachedRadioJob?.cancel()
+        resolving?.cancel()
+        wantsPlay = false
+        nativePlayer?.pause()
+        saveBackgroundCheckpoint()
+    }
+    fun releaseWebView() { // Explicit reset only; ViewModel teardown leaves active service alive.
+        detachedRadioJob?.cancel()
+        generation++; resolving?.cancel(); handler.removeCallbacks(ticker)
+        nativePlayer?.release(); nativePlayer = null
+        _snapshot.value = PlaybackSnapshot()
+    }
+}
+
+internal fun encodeTrackJson(track: MusicTrack): JSONObject = JSONObject().apply {
+    put("videoId", track.videoId)
+    put("title", track.title)
+    put("channel", track.channel)
+    put("thumbnail", track.thumbnail)
+    put("durationSec", track.durationSec)
+    put("durationText", track.durationText)
+}
+
+internal fun decodeTrackJson(obj: JSONObject?): MusicTrack? {
+    if (obj == null) return null
+    val videoId = obj.optString("videoId").trim()
+    val title = obj.optString("title").trim()
+    if (videoId.isBlank() || title.isBlank()) return null
+    return MusicTrack(
+        videoId = videoId,
+        title = title,
+        channel = obj.optString("channel").ifBlank { "YouTube" },
+        thumbnail = obj.optString("thumbnail"),
+        durationSec = obj.optInt("durationSec", 0),
+        durationText = obj.optString("durationText")
+    )
+}
+
+internal fun decodeSavedTrack(raw: String?): MusicTrack? {
+    if (raw.isNullOrBlank()) return null
+    return runCatching { decodeTrackJson(JSONObject(raw)) }.getOrNull()
+}
+
+internal fun decodeSavedQueue(raw: String?): List<MusicTrack> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return runCatching {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                decodeTrackJson(arr.optJSONObject(i))?.let { add(it) }
+            }
+        }
+    }.getOrDefault(emptyList())
+}

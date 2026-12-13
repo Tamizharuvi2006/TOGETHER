@@ -2,7 +2,6 @@ package com.together.music
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.google.android.gms.tasks.Tasks
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.*
@@ -27,11 +26,12 @@ class FirebaseSdkConnectivityTest {
         assertNotNull(FirebaseDatabase.getInstance().reference)
     }
 
-    @Test fun anonymousAuthenticationConnects() {
-        // Preserve an existing authenticated identity; otherwise establish this phone's anonymous identity.
+    @Test fun firebaseAuthDoesNotUseAnonymousSignIn() {
         val auth = FirebaseAuth.getInstance()
-        val user = auth.currentUser ?: Tasks.await(auth.signInAnonymously(), 30, TimeUnit.SECONDS).user
-        assertNotNull("Anonymous sign-in returned no user", user)
+        val user = auth.currentUser
+        if (user != null) {
+            assertFalse("Anonymous sign-in must not be active", user.isAnonymous)
+        }
     }
 
     @Test fun realtimeDatabaseTransportConnects() {

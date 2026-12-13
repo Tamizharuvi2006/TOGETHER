@@ -1,0 +1,78 @@
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt">
+    <aapt:attr name="android:drawable">
+        <vector
+            android:width="108dp"
+            android:height="108dp"
+            android:viewportWidth="108"
+            android:viewportHeight="108">
+            <group android:name="bar1" android:pivotX="37" android:pivotY="54">
+                <path
+                    android:fillColor="#C8B6FF"
+                    android:pathData="M34,46 A3,3 0 0 1 40,46 L40,62 A3,3 0 0 1 34,62 Z" />
+            </group>
+            <group android:name="bar2" android:pivotX="48" android:pivotY="54">
+                <path
+                    android:fillColor="#B9DFA9"
+                    android:pathData="M45,36 A3,3 0 0 1 51,36 L51,72 A3,3 0 0 1 45,72 Z" />
+            </group>
+            <group android:name="bar3" android:pivotX="59" android:pivotY="54">
+                <path
+                    android:fillColor="#C8B6FF"
+                    android:pathData="M56,40 A3,3 0 0 1 62,40 L62,68 A3,3 0 0 1 56,68 Z" />
+            </group>
+            <group android:name="bar4" android:pivotX="70" android:pivotY="54">
+                <path
+                    android:fillColor="#F1BAD6"
+                    android:pathData="M67,45 A3,3 0 0 1 73,45 L73,63 A3,3 0 0 1 67,63 Z" />
+            </group>
+        </vector>
+    </aapt:attr>
+    <target android:name="bar1">
+        <aapt:attr name="android:animation">
+            <objectAnimator
+                android:duration="650"
+                android:propertyName="scaleY"
+                android:repeatCount="infinite"
+                android:repeatMode="reverse"
+                android:valueFrom="0.7"
+                android:valueTo="1.35" />
+        </aapt:attr>
+    </target>
+    <target android:name="bar2">
+        <aapt:attr name="android:animation">
+            <objectAnimator
+                android:duration="650"
+                android:startOffset="130"
+                android:propertyName="scaleY"
+                android:repeatCount="infinite"
+                android:repeatMode="reverse"
+                android:valueFrom="1.15"
+                android:valueTo="0.65" />
+        </aapt:attr>
+    </target>
+    <target android:name="bar3">
+        <aapt:attr name="android:animation">
+            <objectAnimator
+                android:duration="650"
+                android:startOffset="260"
+                android:propertyName="scaleY"
+                android:repeatCount="infinite"
+                android:repeatMode="reverse"
+                android:valueFrom="0.75"
+                android:valueTo="1.28" />
+        </aapt:attr>
+    </target>
+    <target android:name="bar4">
+        <aapt:attr name="android:animation">
+            <objectAnimator
+                android:duration="650"
+                android:startOffset="390"
+                android:propertyName="scaleY"
+                android:repeatCount="infinite"
+                android:repeatMode="reverse"
+                android:valueFrom="1.25"
+                android:valueTo="0.68" />
+        </aapt:attr>
+    </target>
+</animated-vector>

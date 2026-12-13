@@ -9,7 +9,7 @@ val firebaseConfigured = file("google-services.json").isFile
 val local = Properties().apply { rootProject.file("local.properties").inputStream().use { load(it) } }
 android {
     namespace = "com.together.music"
-    compileSdk = 35
+    compileSdk = 36
     defaultConfig {
         applicationId = "com.together.music"
         minSdk = 26
@@ -26,6 +26,15 @@ android {
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-datasource-okhttp:1.5.1")
+    implementation("androidx.media:media:1.7.0")
+    implementation("com.github.maxrave-dev:PipePipeExtractor:78e6f0d162")
+    implementation("com.github.maxrave-dev:BravePipeExtractor:405cae1209")
+    implementation("io.ktor:ktor-client-okhttp:3.3.3")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
+    implementation("io.github.dokar3:quickjs-kt:1.0.15")
+
     // Firebase version management.
     implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
     implementation("com.google.firebase:firebase-auth")
@@ -46,3 +55,6 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
+
+// Both extractors provide protobuf types; use BravePipe's lite runtime.
+configurations.all { exclude(group = "com.google.protobuf", module = "protobuf-java") }

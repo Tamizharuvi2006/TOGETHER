@@ -1,0 +1,95 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "users": {
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || (root.child('users').child(auth.uid).child('pairId').val() != null && (root.child('users').child(auth.uid).child('pairId').val() === data.child('pairId').val() || root.child('pairs').child(root.child('users').child(auth.uid).child('pairId').val()).child('members').child($uid).val() === true)))",
+        "displayName": {
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "newData.isString() && newData.val().length >= 2 && newData.val().length <= 60"
+        },
+        "photoUrl": {
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "newData.isString() && newData.val().length <= 512"
+        },
+        "online": {
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "newData.isBoolean()"
+        },
+        "lastSeen": {
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "newData.isNumber() && newData.val() <= now + 60000"
+        },
+        "pairId": {
+          ".write": "auth != null && (auth.uid === $uid || (!newData.exists() && data.isString() && root.child('pairs').child(data.val()).child('members').child(auth.uid).val() === true))",
+          ".validate": "!newData.exists() || (newData.isString() && newData.val().length >= 8 && newData.val().length <= 128 && root.child('pairs').child(newData.val()).child('members').child(auth.uid).val() === true)"
+        },
+        "pendingCodeHash": {
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "!newData.exists() || (auth.uid === 'jxrTVAYzETYB7NzOdHJ7uIje3X92' && newData.isString() && newData.val() === '37fe85742cdbe5549bee305486910955b5e815c6deb48cc2c16cf1d8988a0f34')"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "pairingCodes": {
+      "$codeHash": {
+        ".read": "auth != null && $codeHash === '37fe85742cdbe5549bee305486910955b5e815c6deb48cc2c16cf1d8988a0f34'",
+        ".write": "auth != null && $codeHash === '37fe85742cdbe5549bee305486910955b5e815c6deb48cc2c16cf1d8988a0f34'",
+        ".validate": "(!newData.exists() && data.exists() && data.child('status').val() === 'pending' && data.child('firstUid').val() === auth.uid) || (newData.exists() && newData.child('firstUid').val() === 'jxrTVAYzETYB7NzOdHJ7uIje3X92' && ((newData.child('status').val() === 'pending' && newData.hasChildren(['status', 'firstUid', 'createdAt', 'expiresAt']) && newData.child('firstUid').val() === auth.uid && newData.child('expiresAt').isNumber() && newData.child('expiresAt').val() > now && newData.child('expiresAt').val() <= now + 1860000 && !root.child('users').child(auth.uid).child('pairId').exists() && (!data.exists() || (data.child('status').val() === 'pending' && data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now))) || (newData.child('status').val() === 'paired' && newData.hasChildren(['status', 'firstUid', 'secondUid', 'pairId', 'completedAt']) && data.exists() && data.child('status').val() === 'pending' && data.child('expiresAt').isNumber() && data.child('expiresAt').val() >= now && data.child('firstUid').val() !== auth.uid && !root.child('users').child(auth.uid).child('pairId').exists() && newData.child('firstUid').val() === data.child('firstUid').val() && newData.child('secondUid').val() === auth.uid && newData.child('secondUid').val() === '5Tme1xNsZBUFVnKHtRXvnDqcxRo2' && newData.child('pairId').isString() && newData.child('pairId').val().length >= 8 && newData.child('pairId').val().length <= 128)))"
+      }
+    },
+    "pairs": {
+      "$pairId": {
+        ".read": "auth != null && data.child('members').child(auth.uid).val() === true",
+        ".write": "auth != null && !data.exists() && $pairId.length >= 8 && $pairId.length <= 128 && newData.hasChildren(['members', 'createdAt', 'codeHash']) && newData.child('codeHash').isString() && newData.child('codeHash').val() === '37fe85742cdbe5549bee305486910955b5e815c6deb48cc2c16cf1d8988a0f34' && newData.child('members').child('jxrTVAYzETYB7NzOdHJ7uIje3X92').val() === true && newData.child('members').child('5Tme1xNsZBUFVnKHtRXvnDqcxRo2').val() === true && root.child('pairingCodes').child(newData.child('codeHash').val()).child('status').val() === 'paired' && root.child('pairingCodes').child(newData.child('codeHash').val()).child('pairId').val() === $pairId && (auth.uid === root.child('pairingCodes').child(newData.child('codeHash').val()).child('firstUid').val() || auth.uid === root.child('pairingCodes').child(newData.child('codeHash').val()).child('secondUid').val()) && newData.child('members').child(root.child('pairingCodes').child(newData.child('codeHash').val()).child('firstUid').val()).val() === true && newData.child('members').child(root.child('pairingCodes').child(newData.child('codeHash').val()).child('secondUid').val()).val() === true",
+        "members": {
+          "$memberUid": {
+            ".validate": "newData.val() === true && ($memberUid === root.child('pairingCodes').child(newData.parent().parent().child('codeHash').val()).child('firstUid').val() || $memberUid === root.child('pairingCodes').child(newData.parent().parent().child('codeHash').val()).child('secondUid').val())"
+          }
+        },
+        "createdAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "codeHash": {
+          ".validate": "newData.isString() && newData.val().length === 64"
+        },
+        "playback": {
+          ".write": "auth != null && root.child('pairs').child($pairId).child('members').child(auth.uid).val() === true",
+          ".validate": "newData.hasChildren(['videoId', 'title', 'channel', 'isPlaying', 'positionMs', 'updatedAt', 'revision', 'updatedBy']) && newData.child('videoId').isString() && newData.child('videoId').val().length === 11 && newData.child('title').isString() && newData.child('title').val().length <= 200 && newData.child('channel').isString() && newData.child('channel').val().length <= 120 && (!newData.child('thumbnailUrl').exists() || (newData.child('thumbnailUrl').isString() && newData.child('thumbnailUrl').val().length <= 512)) && newData.child('isPlaying').isBoolean() && newData.child('positionMs').isNumber() && newData.child('positionMs').val() >= 0 && newData.child('updatedAt').isNumber() && newData.child('revision').isNumber() && newData.child('revision').val() > (data.exists() ? data.child('revision').val() : 0) && newData.child('updatedBy').val() === auth.uid && (!newData.child('commandId').exists() || (newData.child('commandId').isString() && newData.child('commandId').val().length <= 64))"
+        },
+        "queue": {
+          ".write": "auth != null && root.child('pairs').child($pairId).child('members').child(auth.uid).val() === true",
+          "$itemId": {
+            ".validate": "!newData.exists() || (newData.hasChildren(['itemId', 'videoId', 'title', 'channel', 'addedBy', 'addedAt']) && newData.child('itemId').isString() && newData.child('itemId').val() === $itemId && newData.child('videoId').isString() && newData.child('videoId').val().length === 11 && newData.child('title').isString() && newData.child('title').val().length <= 200 && newData.child('channel').isString() && newData.child('channel').val().length <= 120 && (!newData.child('thumbnailUrl').exists() || (newData.child('thumbnailUrl').isString() && newData.child('thumbnailUrl').val().length <= 512)) && (!newData.child('addedByName').exists() || (newData.child('addedByName').isString() && newData.child('addedByName').val().length <= 60)) && newData.child('addedBy').isString() && (data.exists() ? newData.child('addedBy').val() === data.child('addedBy').val() : newData.child('addedBy').val() === auth.uid) && newData.child('addedAt').isNumber())"
+          }
+        },
+        "invite": {
+          ".write": "auth != null && root.child('pairs').child($pairId).child('members').child(auth.uid).val() === true",
+          ".validate": "!newData.exists() || (newData.hasChildren(['inviteId', 'fromUid', 'fromName', 'status', 'updatedAt']) && newData.child('inviteId').isString() && newData.child('inviteId').val().length <= 64 && newData.child('fromUid').isString() && newData.child('fromName').isString() && newData.child('fromName').val().length <= 60 && newData.child('status').isString() && (newData.child('status').val() === 'pending' || newData.child('status').val() === 'accepted' || newData.child('status').val() === 'declined' || newData.child('status').val() === 'cancelled') && newData.child('updatedAt').isNumber() && (!newData.child('trackTitle').exists() || (newData.child('trackTitle').isString() && newData.child('trackTitle').val().length <= 200)))"
+        },
+        "session": {
+          ".write": "auth != null && root.child('pairs').child($pairId).child('members').child(auth.uid).val() === true",
+          ".validate": "!newData.exists() || (newData.hasChildren(['active', 'updatedAt']) && newData.child('active').isBoolean() && newData.child('updatedAt').isNumber())"
+        },
+        "activity": {
+          "$memberUid": {
+            ".write": "auth != null && auth.uid === $memberUid && root.child('pairs').child($pairId).child('members').child(auth.uid).val() === true",
+            ".validate": "!newData.exists() || (newData.hasChildren(['status', 'updatedAt']) && newData.child('status').isString() && newData.child('status').val().length <= 24 && (!newData.child('query').exists() || (newData.child('query').isString() && newData.child('query').val().length <= 120)) && (!newData.child('title').exists() || (newData.child('title').isString() && newData.child('title').val().length <= 200)) && (!newData.child('videoId').exists() || (newData.child('videoId').isString() && newData.child('videoId').val().length <= 24)) && newData.child('updatedAt').isNumber())"
+          }
+        },
+        "chat": {
+          ".write": "auth != null && root.child('pairs').child($pairId).child('members').child(auth.uid).val() === true",
+          "$msgId": {
+            ".validate": "!newData.exists() || (newData.hasChildren(['msgId', 'senderUid', 'senderName', 'text', 'sentAt']) && newData.child('msgId').val() === $msgId && newData.child('senderUid').val() === auth.uid && newData.child('senderName').isString() && newData.child('senderName').val().length <= 60 && newData.child('text').isString() && newData.child('text').val().length >= 1 && newData.child('text').val().length <= 1000 && (!newData.child('trackVideoId').exists() || (newData.child('trackVideoId').isString() && newData.child('trackVideoId').val().length <= 24)) && (!newData.child('trackTitle').exists() || (newData.child('trackTitle').isString() && newData.child('trackTitle').val().length <= 200)) && newData.child('sentAt').isNumber())"
+          }
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    }
+  }
+}

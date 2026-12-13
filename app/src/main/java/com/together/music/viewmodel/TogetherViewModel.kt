@@ -1,112 +1,1211 @@
 package com.together.music.viewmodel
 
 import android.app.Application
+import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.together.music.BuildConfig
+import com.together.music.InviteNotifier
 import com.together.music.data.*
+import com.together.music.playback.AudioChannelMode
+import com.together.music.playback.AudioQualityPreset
+import com.together.music.playback.PlaybackEngine
+import com.together.music.playback.PlaybackSnapshot
+import com.together.music.playback.PlaybackState
+import com.together.music.playback.PlaybackSynchronizer
+import com.together.music.playback.decodeSavedQueue
+import com.together.music.playback.decodeSavedTrack
+import com.together.music.playback.encodeTrackJson
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import java.util.UUID
 
-private val android.content.Context.preferences by preferencesDataStore("together")
+enum class RepeatMode { OFF, ALL, ONE }
+enum class SearchMode { SONGS, PLAYLISTS }
+
+private val Context.preferences by preferencesDataStore("together")
+
+data class HomeMixSpec(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val query: String,
+    val browseId: String? = null,
+    val categoryParams: String? = null,
+    val artworkUrl: String = "",
+    val isTrendingChart: Boolean = false
+)
+
+val HOME_MIXES = listOf(
+    HomeMixSpec("english", "Pop Hits", "Global pop & chartbusters", "Today's Biggest Hits", categoryParams = YTM_CAT_POP),
+    HomeMixSpec("hindi", "Bollywood Hits", "Hindi hits & melodies", "Hindi latest hit songs", categoryParams = YTM_CAT_HINDI),
+    HomeMixSpec("tamil", "Tamil Hits", "Trending Kollywood & indie", "Tamil latest hit songs", categoryParams = TrendingRegion.TAMIL.ytmCategoryParams),
+    HomeMixSpec("telugu", "Telugu Hits", "Tollywood & melodies", "Telugu latest hit songs", categoryParams = TrendingRegion.TELUGU.ytmCategoryParams),
+    HomeMixSpec("malayalam", "Malayalam Hits", "Fresh tracks & classics", "Malayalam latest hit songs", categoryParams = TrendingRegion.MALAYALAM.ytmCategoryParams),
+    HomeMixSpec("latenight", "Late Night", "Midnight chill vibes", "Late night chill songs", categoryParams = YTM_CAT_SLEEP),
+    HomeMixSpec("love", "Love & Acoustic", "Soft romantic tracks", "Romantic love songs", categoryParams = YTM_CAT_ROMANCE),
+    HomeMixSpec("focus", "Lo-Fi Focus", "Instrumental study beats", "Lofi beats study music", categoryParams = YTM_CAT_FOCUS)
+)
+
 data class UiState(
     val nickname: String = "You",
-    val roomCode: String = "together-private", val playlists: List<Playlist> = emptyList(), val history: List<MusicTrack> = emptyList(),
-    val playbackPlaylistId: String? = null, val saveTarget: MusicTrack? = null, val playlistBusy: Boolean = false,
+    val playlists: List<Playlist> = emptyList(),
+    val history: List<MusicTrack> = emptyList(),
+    val playbackPlaylistId: String? = null,
+    val saveTarget: MusicTrack? = null,
+    val playlistBusy: Boolean = false,
     val libraryError: String? = null,
     val connection: ConnectionState = ConnectionState(),
-    val current: MusicTrack? = null, val query: String = "", val results: List<MusicTrack> = emptyList(),
-    val loading: Boolean = false, val searched: Boolean = false, val nextPage: String? = null, val error: String? = null
+    val devSoloMode: Boolean = false,
+    val lowDataPlayback: Boolean = false,
+    val audioQuality: AudioQualityPreset = AudioQualityPreset.STUDIO,
+    val dolbyEnabled: Boolean = true,
+    val keepPlayingOnClose: Boolean = true,
+    val channelMode: AudioChannelMode = AudioChannelMode.BOTH,
+    val sessionInvite: SessionInvite? = null,
+    val pairSession: PairSessionState = PairSessionState(),
+    val partnerActivity: PartnerActivity = PartnerActivity(),
+    val chatMessages: List<ChatMessage> = emptyList(),
+    val trendingRegion: TrendingRegion = TrendingRegion.GLOBAL_AND_INDIA,
+    val trendingTracks: List<MusicTrack> = emptyList(),
+    val trendingLoading: Boolean = false,
+    val trendingError: String? = null,
+    val homePlaylists: List<HomeMixSpec> = emptyList(),
+    val moodPlaylists: List<HomeMixSpec> = emptyList(),
+    val playlistsLoading: Boolean = false,
+    val activeMix: HomeMixSpec? = null,
+    val mixTracks: List<MusicTrack> = emptyList(),
+    val mixLoading: Boolean = false,
+    val mixError: String? = null,
+    val current: MusicTrack? = null,
+    val queue: List<MusicTrack> = emptyList(),
+    val sharedQueue: List<SharedQueueItem> = emptyList(),
+    val shuffle: Boolean = false,
+    val repeatMode: RepeatMode = RepeatMode.OFF,
+    val syncNotice: String? = null,
+    val playerOpenSignal: Int = 0,
+    val searchHistory: List<String> = emptyList(),
+    val query: String = "",
+    val searchMode: SearchMode = SearchMode.SONGS,
+    val results: List<MusicTrack> = emptyList(),
+    val playlistResults: List<HomeMixSpec> = emptyList(),
+    val loading: Boolean = false,
+    val searched: Boolean = false,
+    val nextPage: String? = null,
+    val error: String? = null
 ) {
     val library: List<MusicTrack> get() = playlists.flatMap { it.tracks }.distinctBy { it.videoId }
+    val canAccessMusic: Boolean
+        get() = connection.paired || (BuildConfig.DEBUG && devSoloMode && connection.authUser != null)
     val playbackTracks: List<MusicTrack> get() = playlists.firstOrNull { it.id == playbackPlaylistId }?.tracks.orEmpty()
+    val hasNextTrack: Boolean
+        get() = (if (connection.paired) sharedQueue.isNotEmpty() else queue.isNotEmpty()) ||
+            nextLibraryTrack(playbackTracks, current?.videoId) != null ||
+            (playbackTracks.size > 1 && (shuffle || repeatMode == RepeatMode.ALL))
 }
+
 class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     private val repository = MusicRepository(app)
-    private val connections: ConnectionRepository = UnconfiguredConnectionRepository()
-    private val mutable = MutableStateFlow(UiState())
+    private val connections: ConnectionRepository = TogetherConnectionHub.get(app)
+
+    private val sessionCache by lazy {
+        app.getSharedPreferences("together_session_cache", Context.MODE_PRIVATE)
+    }
+
+    private val mutable = MutableStateFlow(
+        run {
+            val activeTrack = PlaybackEngine.snapshot.value.track
+            val savedTrack = activeTrack ?: decodeSavedTrack(sessionCache.getString("last_track_json", null))
+            val savedQueue = if (activeTrack != null && PlaybackEngine.detachedQueue().isNotEmpty()) {
+                PlaybackEngine.detachedQueue()
+            } else {
+                decodeSavedQueue(sessionCache.getString("last_queue_json", null))
+            }
+            val savedHistory = if (activeTrack != null) PlaybackEngine.detachedHistory() else emptyList()
+            val savedPreset = AudioQualityPreset.fromId(sessionCache.getString("audio_quality", AudioQualityPreset.STUDIO.id))
+            val savedDolby = sessionCache.getBoolean("dolby_enabled", true)
+            val savedKeepBg = sessionCache.getBoolean("keep_playing_on_close", true)
+            UiState(
+                devSoloMode = BuildConfig.DEBUG && sessionCache.getBoolean("dev_solo", false),
+                lowDataPlayback = savedPreset == AudioQualityPreset.SAVER,
+                audioQuality = savedPreset,
+                dolbyEnabled = savedDolby,
+                keepPlayingOnClose = savedKeepBg,
+                current = savedTrack,
+                queue = savedQueue,
+                history = savedHistory
+            )
+        }
+    )
     val state = mutable.asStateFlow()
+    val playback: StateFlow<PlaybackSnapshot> = PlaybackEngine.snapshot
+
     private var searchJob: Job? = null
-    init { viewModelScope.launch { connections.state.collect { connection -> mutable.update { it.copy(connection = connection) } } } }
+    private var trendingJob: Job? = null
+    private var mixJob: Job? = null
+    private var radioJob: Job? = null
+    private val mixCache = LinkedHashMap<String, Pair<Long, List<MusicTrack>>>()
+    private var currentSyncState = PlaybackState()
+    private var lastLocalCommandId: String? = null
+    private var lastDriftCorrectionMs = 0L
+    private var lastHeartbeatPublishMs = 0L
+    private var lastNotifiedInviteId: String? = null
+    private var activityJob: Job? = null
+
+    init {
+        PlaybackEngine.setHandlers(
+            onNext = { next() },
+            onPrevious = { previous() },
+            onTrackEnded = {
+                val snap = state.value
+                if (snap.repeatMode == RepeatMode.ONE) {
+                    seekTo(0f)
+                    PlaybackEngine.play()
+                    snap.current?.let { publishPlaybackState(it, isPlaying = true, positionMs = 0L) }
+                } else if (snap.hasNextTrack) {
+                    next()
+                }
+            },
+            onMetadata = { videoId, title, author -> metadata(videoId, title, author) },
+            onLocalStateChanged = { isPlaying, posMs ->
+                val cur = state.value.current
+                if (cur != null && state.value.connection.paired) {
+                    publishPlaybackState(cur, isPlaying = isPlaying, positionMs = posMs)
+                }
+            }
+        )
+        val restoredPreset = mutable.value.audioQuality
+        val restoredDolby = mutable.value.dolbyEnabled
+        PlaybackEngine.setQualityAndDolby(null, restoredPreset, restoredDolby)
+        mutable.value.current?.let { savedTrack ->
+            val savedPos = sessionCache.getFloat("last_pos_sec", 0f)
+            PlaybackEngine.restoreLastTrack(app, savedTrack, savedPos)
+            syncQueueAvailability()
+        }
+        viewModelScope.launch {
+            yield()
+            PlaybackEngine.init(app)
+        }
+
+        viewModelScope.launch {
+            connections.state.collect { connection ->
+                mutable.update { current ->
+                    val resolvedName = connection.authUser?.displayName?.takeIf { it.isNotBlank() } ?: current.nickname
+                    current.copy(connection = connection, nickname = resolvedName)
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            connections.sharedQueue.collect { items ->
+                mutable.update { it.copy(sharedQueue = items) }
+                syncQueueAvailability()
+            }
+        }
+
+        viewModelScope.launch {
+            connections.sharedPlayback.collect { record ->
+                if (record != null) {
+                    applyRemotePlaybackRecord(record)
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            connections.sessionInvite.collect { invite ->
+                val myUid = state.value.connection.authUser?.uid
+                mutable.update { it.copy(sessionInvite = invite) }
+                if (invite != null && invite.status == "pending" && invite.fromUid != myUid) {
+                    if (invite.inviteId != lastNotifiedInviteId) {
+                        lastNotifiedInviteId = invite.inviteId
+                        InviteNotifier.showInviteNotification(app, invite)
+                    }
+                } else {
+                    InviteNotifier.dismissInviteNotification(app)
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            connections.pairSession.collect { session ->
+                mutable.update { it.copy(pairSession = session) }
+                val assigned = session.myChannel
+                if (session.active && assigned != null && state.value.connection.paired && playback.value.channelMode != assigned) {
+                    PlaybackEngine.setChannelMode(assigned)
+                    mutable.update { it.copy(channelMode = assigned) }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            connections.partnerActivity.collect { activity ->
+                mutable.update { it.copy(partnerActivity = activity) }
+            }
+        }
+
+        viewModelScope.launch {
+            connections.chatMessages.collect { messages ->
+                mutable.update { it.copy(chatMessages = messages) }
+                val latest = messages.lastOrNull()
+                val myUid = state.value.connection.authUser?.uid
+                if (latest == null || latest.senderUid == myUid || PlaybackEngine.isConnectTabVisible()) {
+                    InviteNotifier.syncLatestChatId(latest?.msgId)
+                } else {
+                    val partnerName = state.value.connection.connectedUser?.nickname
+                        ?: latest.senderName.ifBlank { "Partner" }
+                    InviteNotifier.showChatNotificationIfNew(app, latest.msgId, partnerName, latest.text)
+                }
+            }
+        }
+
+        // Periodic drift correction, low-frequency playback position heartbeat while paired, and local checkpointing.
+        viewModelScope.launch {
+            while (isActive) {
+                delay(3000)
+                val ui = state.value
+                val snap = playback.value
+                if (ui.current != null && snap.isPlaying) {
+                    persistPlaybackCheckpoint(snap.positionSec)
+                }
+                if (ui.connection.paired && ui.current != null && snap.isPlaying && currentSyncState.playing) {
+                    val now = System.currentTimeMillis()
+                    val serverNow = PlaybackSynchronizer.estimatedServerNow(now, connections.serverTimeOffsetMs.value)
+                    val expectedMs = PlaybackSynchronizer.expectedPosition(currentSyncState, serverNow)
+                    val localMs = (snap.positionSec * 1000f).toLong()
+                    if (PlaybackSynchronizer.shouldCorrect(localMs, expectedMs) && now - lastDriftCorrectionMs > 5000L) {
+                        lastDriftCorrectionMs = now
+                        PlaybackEngine.seekTo(expectedMs / 1000f, fromSync = true)
+                    } else if (now - lastHeartbeatPublishMs > 15000L && connections.sharedPlayback.value?.updatedBy == ui.connection.authUser?.uid) {
+                        lastHeartbeatPublishMs = now
+                        publishPlaybackState(ui.current, isPlaying = true, positionMs = localMs)
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            app.preferences.data.catch {
+                mutable.update { it.copy(libraryError = "Saved songs could not be loaded. Please reopen the app to try again.") }
+            }.collect { prefs ->
+                val saved = runCatching { decodePlaylists(prefs[stringPreferencesKey("playlists")], prefs[stringPreferencesKey("library")]) }
+                val legacySaver = prefs[booleanPreferencesKey("video_data_saver")] == true
+                val preset = AudioQualityPreset.fromId(
+                    prefs[stringPreferencesKey("audio_quality_preset")]
+                        ?: if (legacySaver) AudioQualityPreset.SAVER.id else AudioQualityPreset.STUDIO.id
+                )
+                val dolby = prefs[booleanPreferencesKey("dolby_enabled")] ?: true
+                val keepBg = prefs[booleanPreferencesKey("keep_playing_on_close")] ?: true
+                PlaybackEngine.setQualityAndDolby(app, preset, dolby)
+                PlaybackEngine.setKeepPlayingOnClose(keepBg)
+                sessionCache.edit()
+                    .putString("audio_quality", preset.id)
+                    .putBoolean("dolby_enabled", dolby)
+                    .putBoolean("keep_playing_on_close", keepBg)
+                    .apply()
+                val soloEnabled = BuildConfig.DEBUG && (prefs[booleanPreferencesKey("dev_solo_mode")] == true)
+                if (sessionCache.getBoolean("dev_solo", false) != soloEnabled) {
+                    sessionCache.edit().putBoolean("dev_solo", soloEnabled).apply()
+                }
+                mutable.update {
+                    val authName = it.connection.authUser?.displayName
+                    it.copy(
+                        nickname = authName ?: prefs[stringPreferencesKey("nickname")] ?: "You",
+                        devSoloMode = soloEnabled,
+                        lowDataPlayback = preset == AudioQualityPreset.SAVER,
+                        audioQuality = preset,
+                        dolbyEnabled = dolby,
+                        keepPlayingOnClose = keepBg,
+                        searchHistory = runCatching {
+                            val array = org.json.JSONArray(prefs[stringPreferencesKey("search_history")] ?: "[]")
+                            (0 until array.length()).map { index -> array.getString(index) }.take(12)
+                        }.getOrDefault(emptyList()),
+                        playlists = saved.getOrDefault(it.playlists),
+                        libraryError = if (saved.isFailure) "Playlists could not be read. Your stored songs have been preserved." else null
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        persistPlaybackState()
+        PlaybackEngine.syncQueueState(state.value.queue, state.value.history, state.value.repeatMode == RepeatMode.ONE)
+        PlaybackEngine.detachUiHandlers()
+        super.onCleared()
+    }
+
+    private fun applyRemotePlaybackRecord(record: SharedPlaybackRecord) {
+        val myUid = state.value.connection.authUser?.uid
+        val incoming = PlaybackState(
+            playing = record.isPlaying,
+            positionMs = record.positionMs,
+            updatedAt = record.updatedAt,
+            revision = record.revision
+        )
+
+        if (PlaybackSynchronizer.isSelfEcho(record.updatedBy, myUid, record.commandId, lastLocalCommandId)) {
+            currentSyncState = PlaybackSynchronizer.accept(currentSyncState, incoming)
+            return
+        }
+
+        val accepted = PlaybackSynchronizer.accept(currentSyncState, incoming)
+        if (accepted.revision <= currentSyncState.revision && currentSyncState.revision > 0L) {
+            return
+        }
+        currentSyncState = accepted
+
+        val serverNow = PlaybackSynchronizer.estimatedServerNow(System.currentTimeMillis(), connections.serverTimeOffsetMs.value)
+        val expectedMs = PlaybackSynchronizer.expectedPosition(accepted, serverNow)
+        val expectedSec = expectedMs / 1000f
+        val partnerName = state.value.connection.connectedUser?.nickname ?: "Partner"
+        val incomingTrack = MusicTrack(
+            videoId = record.videoId,
+            title = record.title.ifBlank { "YouTube video" },
+            channel = record.channel.ifBlank { "YouTube" },
+            thumbnail = record.thumbnailUrl
+        )
+
+        val sameTrack = state.value.current?.videoId == record.videoId
+        if (!sameTrack) {
+            mutable.update {
+                it.copy(
+                    current = incomingTrack,
+                    history = it.history + listOfNotNull(it.current),
+                    syncNotice = "$partnerName selected ${incomingTrack.title}",
+                    playerOpenSignal = if (record.isPlaying) it.playerOpenSignal + 1 else it.playerOpenSignal
+                )
+            }
+            if (record.isPlaying) {
+                PlaybackEngine.loadAndPlay(getApplication(), incomingTrack, startSec = expectedSec, fromSync = true)
+            } else {
+                PlaybackEngine.cueTrack(getApplication(), incomingTrack, positionSec = expectedSec, fromSync = true)
+            }
+            syncQueueAvailability()
+            return
+        }
+
+        val snap = playback.value
+        val localMs = (snap.positionSec * 1000f).toLong()
+        if (record.isPlaying && !snap.isPlaying) {
+            mutable.update {
+                it.copy(
+                    syncNotice = "$partnerName resumed playback",
+                    playerOpenSignal = it.playerOpenSignal + 1
+                )
+            }
+            if (PlaybackSynchronizer.shouldCorrect(localMs, expectedMs)) {
+                PlaybackEngine.seekTo(expectedSec, fromSync = true)
+            }
+            PlaybackEngine.play(fromSync = true)
+        } else if (!record.isPlaying && snap.isPlaying) {
+            mutable.update { it.copy(syncNotice = "$partnerName paused playback") }
+            PlaybackEngine.pauseFromSync()
+            if (PlaybackSynchronizer.shouldCorrect(localMs, expectedMs)) {
+                PlaybackEngine.seekTo(expectedSec, fromSync = true)
+            }
+        } else if (PlaybackSynchronizer.shouldCorrect(localMs, expectedMs)) {
+            val now = System.currentTimeMillis()
+            if (now - lastDriftCorrectionMs > 3000L) {
+                lastDriftCorrectionMs = now
+                PlaybackEngine.seekTo(expectedSec, fromSync = true)
+            }
+        }
+    }
+
+    private fun publishPlaybackState(track: MusicTrack, isPlaying: Boolean, positionMs: Long) {
+        if (!state.value.connection.paired) return
+        val cmdId = UUID.randomUUID().toString()
+        lastLocalCommandId = cmdId
+        lastHeartbeatPublishMs = System.currentTimeMillis()
+        viewModelScope.launch {
+            connections.publishPlayback(
+                videoId = track.videoId,
+                title = track.title,
+                channel = track.channel,
+                thumbnailUrl = track.thumbnail,
+                isPlaying = isPlaying,
+                positionMs = positionMs.coerceAtLeast(0L),
+                commandId = cmdId
+            )
+        }
+    }
+
+    fun register(username: String, email: String, password: String, confirmPassword: String, avatarKey: String) {
+        viewModelScope.launch { connections.register(username, email, password, confirmPassword, avatarKey) }
+    }
+    fun login(email: String, password: String) {
+        viewModelScope.launch { connections.login(email, password) }
+    }
+    fun sendPasswordReset(email: String) {
+        viewModelScope.launch { connections.sendPasswordReset(email) }
+    }
+    fun resendVerificationEmail() {
+        viewModelScope.launch { connections.resendVerificationEmail() }
+    }
+    fun refreshAuthUser() {
+        viewModelScope.launch { connections.refreshAuthUser() }
+    }
+    fun updateProfilePhoto(avatarKey: String) {
+        viewModelScope.launch { connections.updateProfilePhoto(avatarKey) }
+    }
+    fun signOut() {
+        radioJob?.cancel()
+        InviteNotifier.resetSessionTracking()
+        InviteNotifier.dismissInviteNotification(getApplication(), resetId = true)
+        InviteNotifier.dismissChatNotification(getApplication())
+        PlaybackEngine.stopFromService()
+        sessionCache.edit()
+            .remove("dev_solo")
+            .remove("last_track_json")
+            .remove("last_pos_sec")
+            .remove("last_queue_json")
+            .apply()
+        viewModelScope.launch {
+            getApplication<Application>().preferences.edit { it.remove(booleanPreferencesKey("dev_solo_mode")) }
+            connections.signOut()
+        }
+    }
+    fun setDevSoloMode(enabled: Boolean) {
+        if (!BuildConfig.DEBUG) return
+        sessionCache.edit().putBoolean("dev_solo", enabled).apply()
+        mutable.update { it.copy(devSoloMode = enabled) }
+        viewModelScope.launch {
+            getApplication<Application>().preferences.edit {
+                if (enabled) it[booleanPreferencesKey("dev_solo_mode")] = true
+                else it.remove(booleanPreferencesKey("dev_solo_mode"))
+            }
+        }
+    }
+    fun submitPairingCode(rawCode: String) {
+        viewModelScope.launch { connections.submitPairingCode(rawCode) }
+    }
+    fun cancelPendingCode() {
+        viewModelScope.launch { connections.cancelPendingCode() }
+    }
+    fun clearConnectionError() = connections.clearError()
     fun refreshConnections() { viewModelScope.launch { connections.refresh() } }
-    fun connectTo(userId: String) { viewModelScope.launch { connections.connect(userId) } }
-    init { viewModelScope.launch { app.preferences.data.catch {
-        mutable.update { it.copy(libraryError = "Saved songs could not be loaded. Please reopen the app to try again.") }
-    }.collect { prefs ->
-        val saved = runCatching { decodePlaylists(prefs[stringPreferencesKey("playlists")], prefs[stringPreferencesKey("library")]) }
-        mutable.update { it.copy(nickname = prefs[stringPreferencesKey("nickname")] ?: "You", playlists = saved.getOrDefault(it.playlists), libraryError = if (saved.isFailure) "Playlists could not be read. Your stored songs have been preserved." else null) }
-    } } }
-    fun preference(name: String, value: String) { viewModelScope.launch { getApplication<Application>().preferences.edit { it[stringPreferencesKey(name)] = value } } }
-    fun clearPreferences() { viewModelScope.launch { getApplication<Application>().preferences.edit { it.remove(stringPreferencesKey("nickname")) } } }
+    fun unlinkPair() { viewModelScope.launch { connections.unlinkPair() } }
+
+    fun sendSessionInvite() {
+        val title = state.value.current?.title.orEmpty()
+        viewModelScope.launch { connections.sendSessionInvite(title) }
+    }
+
+    fun respondToInvite(accept: Boolean) {
+        InviteNotifier.dismissInviteNotification(getApplication())
+        viewModelScope.launch {
+            connections.respondToInvite(accept)
+            if (accept) {
+                connections.sharedPlayback.value?.let { applyRemotePlaybackRecord(it) }
+            }
+        }
+    }
+
+    fun leaveSession() {
+        PlaybackEngine.setChannelMode(AudioChannelMode.BOTH)
+        mutable.update { it.copy(channelMode = AudioChannelMode.BOTH) }
+        viewModelScope.launch { connections.leaveSession() }
+    }
+
+    fun setChannelMode(mode: AudioChannelMode) {
+        PlaybackEngine.setChannelMode(mode)
+        mutable.update { it.copy(channelMode = mode) }
+        if (state.value.connection.paired && state.value.pairSession.active) {
+            viewModelScope.launch {
+                connections.publishChannelSplit(mode, state.value.pairSession.partnerChannel)
+            }
+        }
+    }
+
+    fun swapChannelSplit() {
+        val curMine = state.value.channelMode
+        val nextMine = curMine.swapped()
+        PlaybackEngine.setChannelMode(nextMine)
+        mutable.update { it.copy(channelMode = nextMine) }
+        if (state.value.connection.paired && state.value.pairSession.active) {
+            val curPartner = state.value.pairSession.partnerChannel
+            val nextPartner = curPartner?.swapped() ?: nextMine.swapped()
+            viewModelScope.launch { connections.publishChannelSplit(nextMine, nextPartner) }
+        }
+    }
+
+    fun randomizeChannelSplit() {
+        val leftFirst = kotlin.random.Random.nextBoolean()
+        val mySide = if (leftFirst) AudioChannelMode.LEFT else AudioChannelMode.RIGHT
+        val partnerSide = if (leftFirst) AudioChannelMode.RIGHT else AudioChannelMode.LEFT
+        PlaybackEngine.setChannelMode(mySide)
+        mutable.update { it.copy(channelMode = mySide) }
+        if (state.value.connection.paired) {
+            viewModelScope.launch { connections.publishChannelSplit(mySide, partnerSide) }
+        }
+    }
+
+    fun resetBothChannels() {
+        PlaybackEngine.setChannelMode(AudioChannelMode.BOTH)
+        mutable.update { it.copy(channelMode = AudioChannelMode.BOTH) }
+        if (state.value.connection.paired && state.value.pairSession.active) {
+            viewModelScope.launch { connections.publishChannelSplit(AudioChannelMode.BOTH, AudioChannelMode.BOTH) }
+        }
+    }
+
+    fun sendChatMessage(text: String, shareCurrentTrack: Boolean = false) {
+        val track = if (shareCurrentTrack) state.value.current else null
+        viewModelScope.launch { connections.sendChatMessage(text, track) }
+    }
+
+    private fun reportActivity(status: String, query: String = "", title: String = "", videoId: String = "") {
+        if (!state.value.connection.paired) return
+        activityJob?.cancel()
+        activityJob = viewModelScope.launch {
+            if (status == "searching") delay(220)
+            connections.updateActivity(status, query, title, videoId)
+        }
+    }
+
+    fun preference(name: String, value: String) {
+        viewModelScope.launch { getApplication<Application>().preferences.edit { it[stringPreferencesKey(name)] = value } }
+    }
+    fun clearPreferences() {
+        viewModelScope.launch { getApplication<Application>().preferences.edit { it.remove(stringPreferencesKey("nickname")) } }
+    }
+    fun setAudioQuality(preset: AudioQualityPreset) {
+        val dolby = state.value.dolbyEnabled
+        PlaybackEngine.setQualityAndDolby(getApplication(), preset, dolby)
+        sessionCache.edit().putString("audio_quality", preset.id).apply()
+        mutable.update { it.copy(audioQuality = preset, lowDataPlayback = preset == AudioQualityPreset.SAVER) }
+        viewModelScope.launch {
+            getApplication<Application>().preferences.edit {
+                it[stringPreferencesKey("audio_quality_preset")] = preset.id
+                it[booleanPreferencesKey("video_data_saver")] = preset == AudioQualityPreset.SAVER
+            }
+        }
+    }
+
+    fun setDolbyEnabled(enabled: Boolean) {
+        val preset = state.value.audioQuality
+        PlaybackEngine.setQualityAndDolby(getApplication(), preset, enabled)
+        sessionCache.edit().putBoolean("dolby_enabled", enabled).apply()
+        mutable.update { it.copy(dolbyEnabled = enabled) }
+        viewModelScope.launch {
+            getApplication<Application>().preferences.edit {
+                it[booleanPreferencesKey("dolby_enabled")] = enabled
+            }
+        }
+    }
+
+    fun setKeepPlayingOnClose(enabled: Boolean) {
+        PlaybackEngine.setKeepPlayingOnClose(enabled)
+        sessionCache.edit().putBoolean("keep_playing_on_close", enabled).apply()
+        mutable.update { it.copy(keepPlayingOnClose = enabled) }
+        viewModelScope.launch {
+            getApplication<Application>().preferences.edit {
+                it[booleanPreferencesKey("keep_playing_on_close")] = enabled
+            }
+        }
+    }
+
+    fun toggleLowDataPlayback() {
+        val nextPreset = if (state.value.lowDataPlayback) AudioQualityPreset.STUDIO else AudioQualityPreset.SAVER
+        setAudioQuality(nextPreset)
+    }
+
+    fun persistPlaybackState() {
+        persistPlaybackCheckpoint(playback.value.positionSec)
+    }
+
+    private fun persistPlaybackCheckpoint(positionSec: Float? = null) {
+        val ui = state.value
+        val cur = ui.current
+        val editor = sessionCache.edit()
+        if (cur == null) {
+            editor.remove("last_track_json").remove("last_pos_sec").remove("last_queue_json").apply()
+            return
+        }
+        val safePos = (positionSec ?: playback.value.positionSec).coerceAtLeast(0f)
+        val effectiveTrack = if (cur.durationSec <= 0 && playback.value.durationSec > 1f) {
+            cur.copy(durationSec = playback.value.durationSec.toInt())
+        } else cur
+        editor.putString("last_track_json", encodeTrackJson(effectiveTrack).toString())
+        editor.putFloat("last_pos_sec", safePos)
+        if (!ui.connection.paired) {
+            val arr = org.json.JSONArray()
+            ui.queue.take(15).forEach { arr.put(encodeTrackJson(it)) }
+            editor.putString("last_queue_json", arr.toString())
+        }
+        editor.apply()
+    }
+
     fun message(message: String?) { mutable.update { it.copy(error = message) } }
+
+    fun clearSearchHistory() {
+        mutable.update { it.copy(searchHistory = emptyList()) }
+        viewModelScope.launch { getApplication<Application>().preferences.edit { it.remove(stringPreferencesKey("search_history")) } }
+    }
+
     fun query(value: String) {
         searchJob?.cancel()
-        mutable.update { it.copy(query = value, loading = false, results = emptyList(), searched = false, nextPage = null, error = null) }
+        mutable.update {
+            it.copy(
+                query = value,
+                loading = false,
+                results = emptyList(),
+                playlistResults = emptyList(),
+                searched = false,
+                nextPage = null,
+                error = null
+            )
+        }
         when (val input = parseMusicInput(value)) {
             is MusicInput.Video -> {
-                mutable.update { it.copy(results = listOf(MusicTrack(input.videoId, "YouTube video", "YouTube")), searched = true) }
+                mutable.update {
+                    it.copy(
+                        searchMode = SearchMode.SONGS,
+                        results = listOf(MusicTrack(input.videoId, "YouTube video", "YouTube")),
+                        searched = true
+                    )
+                }
                 return
             }
             MusicInput.InvalidLink -> {
                 mutable.update { it.copy(error = "Use a YouTube video link, or search by song or artist.", searched = true) }
                 return
             }
-            is MusicInput.Name -> if (input.query.length < 2) return
+            is MusicInput.Name -> {
+                if (input.query.length < 2) {
+                    if (value.isBlank()) reportActivity("browsing")
+                    return
+                }
+                reportActivity("searching", query = input.query)
+            }
         }
         searchJob = viewModelScope.launch { delay(500); search(false) }
     }
+
+    fun setSearchMode(mode: SearchMode) {
+        if (state.value.searchMode == mode) return
+        mutable.update { it.copy(searchMode = mode, error = null) }
+        val input = parseMusicInput(state.value.query)
+        if (input is MusicInput.Name && input.query.length >= 2) {
+            val needsFetch = if (mode == SearchMode.PLAYLISTS) state.value.playlistResults.isEmpty() else state.value.results.isEmpty()
+            if (needsFetch) {
+                searchJob?.cancel()
+                searchJob = viewModelScope.launch { search(false) }
+            }
+        }
+    }
+
     fun submitSearch(): MusicTrack? {
         val input = parseMusicInput(state.value.query)
         if (input is MusicInput.Video) return MusicTrack(input.videoId, "YouTube video", "YouTube")
-        if (input is MusicInput.Name && input.query.length >= 2 && !state.value.loading && !state.value.searched) {
+        if (input is MusicInput.Name && input.query.length >= 2 && !state.value.loading) {
             searchJob?.cancel()
             searchJob = viewModelScope.launch { search(false) }
         }
         return null
     }
-    fun more() { if (!state.value.loading) { searchJob = viewModelScope.launch { search(true) } } }
+
+    fun more() { if (!state.value.loading && state.value.searchMode == SearchMode.SONGS) { searchJob = viewModelScope.launch { search(true) } } }
+
+    private fun YouTubePlaylistItem.toHomeMixSpec(): HomeMixSpec =
+        HomeMixSpec(
+            id = browseId,
+            title = title,
+            subtitle = subtitle,
+            query = title,
+            browseId = browseId,
+            artworkUrl = thumbnail
+        )
+
+    fun loadHomeFeed(region: TrendingRegion = state.value.trendingRegion, force: Boolean = false) {
+        val regionChanged = region != state.value.trendingRegion
+        if (!force && !regionChanged && (state.value.trendingLoading || (state.value.trendingTracks.isNotEmpty() && state.value.homePlaylists.isNotEmpty()))) return
+        trendingJob?.cancel()
+        trendingJob = viewModelScope.launch {
+            mutable.update {
+                it.copy(
+                    trendingRegion = region,
+                    trendingLoading = true,
+                    playlistsLoading = it.homePlaylists.isEmpty() || regionChanged || force,
+                    trendingError = null,
+                    trendingTracks = if (regionChanged) emptyList() else it.trendingTracks,
+                    homePlaylists = if (regionChanged) emptyList() else it.homePlaylists
+                )
+            }
+            try {
+                // Fetch regional songs first so categoryFeedCache immediately populates for home playlists too.
+                val tracks = repository.fetchTrendingSouthMusic(region = region, forceRefresh = force)
+                mutable.update {
+                    it.copy(
+                        trendingLoading = false,
+                        trendingTracks = tracks,
+                        trendingError = null
+                    )
+                }
+                val homePls = runCatching { repository.fetchHomePlaylists(moodOnly = false, region = region, forceRefresh = force) }
+                    .getOrDefault(emptyList())
+                    .map { it.toHomeMixSpec() }
+                val moodPls = if (!force && state.value.moodPlaylists.isNotEmpty()) {
+                    state.value.moodPlaylists
+                } else {
+                    runCatching { repository.fetchHomePlaylists(moodOnly = true, region = region, forceRefresh = force) }
+                        .getOrDefault(emptyList())
+                        .map { it.toHomeMixSpec() }
+                }
+                mutable.update {
+                    it.copy(
+                        playlistsLoading = false,
+                        homePlaylists = homePls.ifEmpty { it.homePlaylists },
+                        moodPlaylists = moodPls.ifEmpty { it.moodPlaylists }
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                val homePls = runCatching { repository.fetchHomePlaylists(moodOnly = false, region = region, forceRefresh = false) }
+                    .getOrDefault(emptyList())
+                    .map { it.toHomeMixSpec() }
+                val moodPls = if (state.value.moodPlaylists.isNotEmpty()) {
+                    state.value.moodPlaylists
+                } else {
+                    runCatching { repository.fetchHomePlaylists(moodOnly = true, region = region, forceRefresh = false) }
+                        .getOrDefault(emptyList())
+                        .map { it.toHomeMixSpec() }
+                }
+                mutable.update {
+                    it.copy(
+                        trendingLoading = false,
+                        playlistsLoading = false,
+                        homePlaylists = homePls.ifEmpty { it.homePlaylists },
+                        moodPlaylists = moodPls.ifEmpty { it.moodPlaylists },
+                        trendingError = e.message ?: "Could not load trending music."
+                    )
+                }
+            }
+        }
+    }
+
+    fun openMix(spec: HomeMixSpec) {
+        val cached = mixCache[spec.id]?.takeIf { System.currentTimeMillis() - it.first < 1_800_000L }?.second
+        mutable.update {
+            it.copy(
+                activeMix = spec,
+                mixTracks = cached ?: if (spec.isTrendingChart) it.trendingTracks else emptyList(),
+                mixLoading = cached == null && !(spec.isTrendingChart && it.trendingTracks.isNotEmpty()),
+                mixError = null
+            )
+        }
+        if (cached != null || (spec.isTrendingChart && state.value.trendingTracks.isNotEmpty())) return
+        mixJob?.cancel()
+        mixJob = viewModelScope.launch {
+            try {
+                val tracks = if (spec.isTrendingChart) {
+                    repository.fetchTrendingSouthMusic(state.value.trendingRegion)
+                } else {
+                    repository.loadMixTracks(spec.query, browseId = spec.browseId, categoryParams = spec.categoryParams)
+                }
+                mixCache[spec.id] = System.currentTimeMillis() to tracks
+                if (state.value.activeMix?.id == spec.id) {
+                    mutable.update { it.copy(mixLoading = false, mixTracks = tracks, mixError = null) }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                if (state.value.activeMix?.id == spec.id) {
+                    mutable.update { it.copy(mixLoading = false, mixError = e.message ?: "Could not load ${spec.title}.") }
+                }
+            }
+        }
+    }
+
+    fun closeMix() {
+        mixJob?.cancel()
+        mutable.update { it.copy(activeMix = null, mixLoading = false, mixError = null) }
+    }
+
+    fun playMix(spec: HomeMixSpec, onStarted: () -> Unit = {}) {
+        val cached = mixCache[spec.id]?.takeIf { System.currentTimeMillis() - it.first < 1_800_000L }?.second
+            ?: if (spec.isTrendingChart && state.value.trendingTracks.isNotEmpty()) state.value.trendingTracks else null
+        if (!cached.isNullOrEmpty()) {
+            playFromCollection(cached, 0)
+            onStarted()
+            return
+        }
+        mixJob?.cancel()
+        mutable.update { it.copy(activeMix = spec, mixTracks = emptyList(), mixLoading = true, mixError = null) }
+        mixJob = viewModelScope.launch {
+            try {
+                val tracks = if (spec.isTrendingChart) {
+                    repository.fetchTrendingSouthMusic(state.value.trendingRegion)
+                } else {
+                    repository.loadMixTracks(spec.query, browseId = spec.browseId, categoryParams = spec.categoryParams)
+                }
+                mixCache[spec.id] = System.currentTimeMillis() to tracks
+                mutable.update { it.copy(mixLoading = false, mixTracks = tracks, mixError = null) }
+                if (tracks.isNotEmpty()) {
+                    playFromCollection(tracks, 0)
+                    onStarted()
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                mutable.update { it.copy(mixLoading = false, mixError = e.message ?: "Could not load ${spec.title}.") }
+            }
+        }
+    }
+
+    fun playFromCollection(tracks: List<MusicTrack>, startIndex: Int = 0) {
+        if (startIndex !in tracks.indices) return
+        val first = tracks[startIndex]
+        val remaining = tracks.drop(startIndex + 1).take(15)
+        play(first, autoSuggestUpNext = false)
+        if (remaining.isEmpty()) {
+            if (!state.value.connection.paired) loadAutoUpNext(first)
+            return
+        }
+        if (state.value.connection.paired) {
+            viewModelScope.launch {
+                remaining.forEach { connections.addQueueItem(it) }
+            }
+        } else {
+            mutable.update { current ->
+                current.copy(queue = remaining.distinctBy { it.videoId })
+            }
+            syncQueueAvailability()
+            persistPlaybackCheckpoint(0f)
+        }
+    }
+
+    fun queueAllTracks(tracks: List<MusicTrack>) {
+        val batch = tracks.take(15).distinctBy { it.videoId }
+        if (batch.isEmpty()) return
+        if (state.value.current == null) {
+            playFromCollection(batch, 0)
+            return
+        }
+        if (state.value.connection.paired) {
+            viewModelScope.launch { batch.forEach { connections.addQueueItem(it) } }
+            return
+        }
+        mutable.update { current ->
+            val seen = current.queue.mapTo(HashSet()) { it.videoId }
+            val additions = batch.filter { seen.add(it.videoId) }
+            current.copy(queue = additions + current.queue)
+        }
+        syncQueueAvailability()
+        persistPlaybackCheckpoint()
+    }
+
     private suspend fun search(more: Boolean) {
         val snapshot = state.value
         mutable.update { it.copy(loading = true, error = null) }
         try {
-            val page = repository.search(snapshot.query, if (more) snapshot.nextPage else null)
-            currentCoroutineContext().ensureActive()
-            mutable.update { it.copy(loading = false, searched = true, results = if (more) (it.results + page.tracks).distinctBy { t -> t.videoId } else page.tracks, nextPage = page.nextPage) }
-        } catch (cancel: CancellationException) { throw cancel }
-        catch (e: Exception) { mutable.update { it.copy(loading = false, searched = true, error = e.message ?: "Search failed. Check your connection.") } }
-    }
-    private fun editPlaylists(closeSave: Boolean = false, transform: (List<Playlist>) -> List<Playlist>) {
-      if (state.value.playlistBusy) return
-      mutable.update { it.copy(playlistBusy = true) }
-      viewModelScope.launch {
-        try {
-            getApplication<Application>().preferences.edit { prefs ->
-                val key = stringPreferencesKey("playlists")
-                prefs[key] = encodePlaylists(transform(decodePlaylists(prefs[key], prefs[stringPreferencesKey("library")])) )
+            if (snapshot.searchMode == SearchMode.PLAYLISTS && !more) {
+                val playlists = repository.searchPlaylists(snapshot.query)
+                    .map { it.toHomeMixSpec() }
+                currentCoroutineContext().ensureActive()
+                mutable.update {
+                    it.copy(
+                        loading = false,
+                        searched = true,
+                        playlistResults = playlists
+                    )
+                }
+            } else {
+                val page = repository.search(snapshot.query, if (more) snapshot.nextPage else null)
+                currentCoroutineContext().ensureActive()
+                mutable.update {
+                    it.copy(
+                        loading = false,
+                        searched = true,
+                        results = if (more) (it.results + page.tracks).distinctBy { t -> t.videoId } else page.tracks,
+                        nextPage = page.nextPage
+                    )
+                }
             }
-            mutable.update { it.copy(saveTarget = if (closeSave) null else it.saveTarget, libraryError = null) }
-        } catch (cancel: CancellationException) { throw cancel }
-        catch (e: Exception) { mutable.update { it.copy(libraryError = "Could not update playlists. Please try again.") } }
-        finally { mutable.update { it.copy(playlistBusy = false) } }
-    } }
+            if (!more) {
+                val history = (listOf(snapshot.query.trim()) + state.value.searchHistory).filter { it.isNotBlank() }.distinct().take(12)
+                getApplication<Application>().preferences.edit { prefs -> prefs[stringPreferencesKey("search_history")] = org.json.JSONArray(history).toString() }
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            mutable.update { it.copy(loading = false, searched = true, error = e.message ?: "Search failed. Check your connection.") }
+        }
+    }
+
+    private fun editPlaylists(closeSave: Boolean = false, transform: (List<Playlist>) -> List<Playlist>) {
+        if (state.value.playlistBusy) return
+        mutable.update { it.copy(playlistBusy = true) }
+        viewModelScope.launch {
+            try {
+                getApplication<Application>().preferences.edit { prefs ->
+                    val key = stringPreferencesKey("playlists")
+                    prefs[key] = encodePlaylists(transform(decodePlaylists(prefs[key], prefs[stringPreferencesKey("library")])))
+                }
+                mutable.update { it.copy(saveTarget = if (closeSave) null else it.saveTarget, libraryError = null) }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                mutable.update { it.copy(libraryError = "Could not update playlists. Please try again.") }
+            } finally {
+                mutable.update { it.copy(playlistBusy = false) }
+            }
+        }
+    }
+
     fun requestSave(track: MusicTrack) { mutable.update { it.copy(saveTarget = track, libraryError = null) } }
     fun dismissSave() { mutable.update { it.copy(saveTarget = null) } }
     fun saveTo(playlistId: String, track: MusicTrack) = editPlaylists(closeSave = true) { addToPlaylist(it, playlistId, track) }
-    fun createPlaylist(name: String, track: MusicTrack? = null) = editPlaylists(closeSave = track != null) { com.together.music.data.createPlaylist(it, java.util.UUID.randomUUID().toString(), name, track) }
-    fun removeSaved(playlistId: String, videoId: String) = editPlaylists { it.map { p -> if (p.id == playlistId) p.copy(tracks = p.tracks.filterNot { track -> track.videoId == videoId }) else p } }
-    fun renamePlaylist(playlistId: String, name: String) = editPlaylists { require(name.trim().isNotEmpty() && name.trim().length <= 40); it.map { p -> if (p.id == playlistId) p.copy(name = name.trim()) else p } }
-    fun deletePlaylist(playlistId: String) = editPlaylists { it.filterNot { p -> p.id == playlistId } }
-    fun play(track: MusicTrack, playlistId: String? = null) { mutable.update { it.copy(current = track, playbackPlaylistId = playlistId, history = if (it.playbackPlaylistId == playlistId) it.history + listOfNotNull(it.current) else emptyList()) } }
-    fun metadata(videoId: String, title: String, author: String) { mutable.update { state ->
-        val current = state.current
-        if (current?.videoId == videoId && title.isNotBlank()) state.copy(current = current.copy(title = title, channel = author.ifBlank { current.channel })) else state
+    fun createPlaylist(name: String, track: MusicTrack? = null) = editPlaylists(closeSave = track != null) {
+        com.together.music.data.createPlaylist(it, UUID.randomUUID().toString(), name, track)
     }
-        if (title.isNotBlank() && state.value.library.any { it.videoId == videoId && (it.title != title || (author.isNotBlank() && it.channel != author)) }) {
-            editPlaylists { playlists -> playlists.map { p -> p.copy(tracks = p.tracks.map { if (it.videoId == videoId) it.copy(title = title, channel = author.ifBlank { it.channel }) else it }) } }
+    fun removeSaved(playlistId: String, videoId: String) = editPlaylists {
+        it.map { p -> if (p.id == playlistId) p.copy(tracks = p.tracks.filterNot { track -> track.videoId == videoId }) else p }
+    }
+    fun renamePlaylist(playlistId: String, name: String) = editPlaylists {
+        require(name.trim().isNotEmpty() && name.trim().length <= 40)
+        it.map { p -> if (p.id == playlistId) p.copy(name = name.trim()) else p }
+    }
+    fun deletePlaylist(playlistId: String) = editPlaylists { it.filterNot { p -> p.id == playlistId } }
+
+    fun play(track: MusicTrack, playlistId: String? = null, autoSuggestUpNext: Boolean = true) {
+        mutable.update {
+            it.copy(
+                current = track,
+                playbackPlaylistId = playlistId,
+                syncNotice = null,
+                history = if (it.playbackPlaylistId == playlistId) it.history + listOfNotNull(it.current) else emptyList()
+            )
+        }
+        PlaybackEngine.loadAndPlay(getApplication(), track)
+        publishPlaybackState(track, isPlaying = true, positionMs = 0L)
+        reportActivity("listening", title = track.title, videoId = track.videoId)
+        syncQueueAvailability()
+        persistPlaybackCheckpoint(0f)
+        if (autoSuggestUpNext && !state.value.connection.paired) {
+            loadAutoUpNext(track, clearExisting = true)
         }
     }
-    fun next() { mutable.update { state -> nextLibraryTrack(state.playbackTracks, state.current?.videoId)?.let { state.copy(current = it, history = state.history + listOfNotNull(state.current)) } ?: state } }
-    fun previous() { mutable.update { if (it.history.isEmpty()) it else it.copy(current = it.history.last(), history = it.history.dropLast(1)) } }
+
+    private fun loadAutoUpNext(seedTrack: MusicTrack, clearExisting: Boolean = false) {
+        val snapshot = state.value
+        radioJob?.cancel()
+        radioJob = viewModelScope.launch {
+            val exclude = buildSet {
+                add(seedTrack.videoId)
+                if (!clearExisting) snapshot.queue.forEach { add(it.videoId) }
+                snapshot.history.takeLast(12).forEach { add(it.videoId) }
+            }
+            val affinity = snapshot.searchHistory.take(2)
+            val suggestions = runCatching {
+                repository.fetchUpNextRadio(seedTrack, excludeVideoIds = exclude, userAffinityQueries = affinity)
+            }.getOrDefault(emptyList())
+            if (suggestions.isEmpty() || state.value.current?.videoId != seedTrack.videoId) return@launch
+            mutable.update { current ->
+                val baseQueue = if (clearExisting) emptyList() else current.queue
+                val seen = baseQueue.mapTo(HashSet()) { it.videoId }.apply { add(seedTrack.videoId) }
+                val additions = suggestions.filter { seen.add(it.videoId) }.take(18)
+                current.copy(queue = baseQueue + additions)
+            }
+            syncQueueAvailability()
+            persistPlaybackCheckpoint()
+        }
+    }
+
+    fun togglePlayPause() {
+        val nextPlaying = !playback.value.isPlaying
+        PlaybackEngine.togglePlayPause()
+        val posSec = playback.value.positionSec
+        persistPlaybackCheckpoint(posSec)
+        state.value.current?.let { track ->
+            val posMs = (posSec * 1000f).toLong()
+            publishPlaybackState(track, isPlaying = nextPlaying, positionMs = posMs)
+        }
+    }
+
+    fun seekTo(seconds: Float) {
+        PlaybackEngine.seekTo(seconds)
+        persistPlaybackCheckpoint(seconds)
+        state.value.current?.let { track ->
+            publishPlaybackState(track, isPlaying = playback.value.isPlaying, positionMs = (seconds * 1000f).toLong())
+        }
+    }
+
+    fun toggleShuffle() {
+        mutable.update { it.copy(shuffle = !it.shuffle) }
+        syncQueueAvailability()
+    }
+
+    fun cycleRepeatMode() {
+        mutable.update {
+            val nextMode = when (it.repeatMode) {
+                RepeatMode.OFF -> RepeatMode.ALL
+                RepeatMode.ALL -> RepeatMode.ONE
+                RepeatMode.ONE -> RepeatMode.OFF
+            }
+            it.copy(repeatMode = nextMode)
+        }
+        syncQueueAvailability()
+    }
+
+    fun addToQueue(track: MusicTrack) {
+        if (state.value.current == null) {
+            play(track)
+            return
+        }
+        if (state.value.connection.paired) {
+            viewModelScope.launch { connections.addQueueItem(track) }
+            return
+        }
+        mutable.update { current ->
+            if (current.queue.any { it.videoId == track.videoId }) current
+            else current.copy(queue = listOf(track) + current.queue)
+        }
+        syncQueueAvailability()
+        persistPlaybackCheckpoint()
+    }
+
+    fun removeFromQueue(itemIdOrVideoId: String) {
+        if (state.value.connection.paired) {
+            viewModelScope.launch { connections.removeQueueItem(itemIdOrVideoId) }
+            return
+        }
+        mutable.update { current ->
+            current.copy(queue = current.queue.filterNot { it.videoId == itemIdOrVideoId })
+        }
+        syncQueueAvailability()
+        persistPlaybackCheckpoint()
+    }
+
+    fun playQueuedLocal(index: Int) {
+        var selected: MusicTrack? = null
+        mutable.update { current ->
+            if (index !in current.queue.indices) current
+            else {
+                val track = current.queue[index]
+                selected = track
+                current.copy(
+                    current = track,
+                    queue = current.queue.drop(index + 1),
+                    history = current.history + listOfNotNull(current.current),
+                    syncNotice = null
+                )
+            }
+        }
+        selected?.let { track ->
+            PlaybackEngine.loadAndPlay(getApplication(), track)
+            publishPlaybackState(track, isPlaying = true, positionMs = 0L)
+            persistPlaybackCheckpoint(0f)
+            if (!state.value.connection.paired && state.value.queue.size <= 2) {
+                loadAutoUpNext(track, clearExisting = false)
+            }
+        }
+        syncQueueAvailability()
+    }
+
+    fun playQueuedItem(item: SharedQueueItem) {
+        val track = MusicTrack(item.videoId, item.title, item.channel, item.thumbnailUrl)
+        mutable.update {
+            it.copy(
+                current = track,
+                history = it.history + listOfNotNull(it.current),
+                syncNotice = null
+            )
+        }
+        PlaybackEngine.loadAndPlay(getApplication(), track)
+        val cmdId = UUID.randomUUID().toString()
+        lastLocalCommandId = cmdId
+        viewModelScope.launch { connections.playQueueItem(item, cmdId) }
+        reportActivity("listening", title = track.title, videoId = track.videoId)
+        syncQueueAvailability()
+    }
+
+    fun metadata(videoId: String, title: String, author: String) {
+        var updatedTrack: MusicTrack? = null
+        mutable.update { state ->
+            val current = state.current
+            if (current?.videoId == videoId && title.isNotBlank()) {
+                val updated = current.copy(title = title, channel = author.ifBlank { current.channel })
+                updatedTrack = updated
+                state.copy(current = updated)
+            } else state
+        }
+        updatedTrack?.let { PlaybackEngine.updateCurrentTrackMetadata(it) }
+        if (title.isNotBlank() && state.value.library.any { it.videoId == videoId && (it.title != title || (author.isNotBlank() && it.channel != author)) }) {
+            editPlaylists { playlists ->
+                playlists.map { p ->
+                    p.copy(tracks = p.tracks.map {
+                        if (it.videoId == videoId) it.copy(title = title, channel = author.ifBlank { it.channel }) else it
+                    })
+                }
+            }
+        }
+    }
+
+    fun next() {
+        val currentState = state.value
+        if (currentState.connection.paired && currentState.sharedQueue.isNotEmpty()) {
+            playQueuedItem(currentState.sharedQueue.first())
+            return
+        }
+        var nextTrack: MusicTrack? = null
+        mutable.update { state ->
+            if (!state.connection.paired && state.queue.isNotEmpty()) {
+                val queued = state.queue.first()
+                nextTrack = queued
+                state.copy(
+                    current = queued,
+                    queue = state.queue.drop(1),
+                    history = state.history + listOfNotNull(state.current)
+                )
+            } else {
+                val candidate = when {
+                    state.shuffle && state.playbackTracks.size > 1 ->
+                        state.playbackTracks.filter { it.videoId != state.current?.videoId }.randomOrNull()
+                    else -> nextLibraryTrack(state.playbackTracks, state.current?.videoId)
+                        ?: if (state.repeatMode == RepeatMode.ALL && state.playbackTracks.isNotEmpty()) state.playbackTracks.first() else null
+                }
+                candidate?.let {
+                    nextTrack = it
+                    state.copy(current = it, history = state.history + listOfNotNull(state.current))
+                } ?: state
+            }
+        }
+        nextTrack?.let { track ->
+            PlaybackEngine.loadAndPlay(getApplication(), track)
+            publishPlaybackState(track, isPlaying = true, positionMs = 0L)
+            persistPlaybackCheckpoint(0f)
+            if (!state.value.connection.paired && state.value.queue.size <= 2) {
+                loadAutoUpNext(track, clearExisting = false)
+            }
+        }
+        syncQueueAvailability()
+    }
+
+    fun previous() {
+        var prevTrack: MusicTrack? = null
+        mutable.update {
+            if (it.history.isEmpty()) it
+            else {
+                prevTrack = it.history.last()
+                it.copy(current = it.history.last(), history = it.history.dropLast(1))
+            }
+        }
+        prevTrack?.let { track ->
+            PlaybackEngine.loadAndPlay(getApplication(), track)
+            publishPlaybackState(track, isPlaying = true, positionMs = 0L)
+            persistPlaybackCheckpoint(0f)
+        }
+        syncQueueAvailability()
+    }
+
+    private fun syncQueueAvailability() {
+        val snap = state.value
+        PlaybackEngine.syncQueueState(snap.queue, snap.history, snap.repeatMode == RepeatMode.ONE)
+        PlaybackEngine.updateQueueAvailability(hasNext = snap.hasNextTrack, hasPrevious = snap.history.isNotEmpty())
+    }
 }
