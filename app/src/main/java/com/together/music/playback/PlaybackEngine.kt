@@ -112,6 +112,8 @@ object PlaybackEngine {
     private var localStateHandler: ((Boolean, Long) -> Unit)? = null
     @Volatile
     private var activeAudioTrack: WeakReference<AudioTrack>? = null
+    @Volatile
+    private var lastKnownVolume: Float = 1f
     private val ticker = object : Runnable {
         override fun run() {
             nativePlayer?.let { p ->
@@ -196,7 +198,7 @@ object PlaybackEngine {
     @Suppress("DEPRECATION")
     private fun applyStereoBalanceToTrack(
         track: AudioTrack? = activeAudioTrack?.get(),
-        masterVol: Float = nativePlayer?.volume ?: 1f
+        masterVol: Float = lastKnownVolume
     ) {
         if (track == null) return
         val (lGain, rGain) = hardwareStereoGains(channelProcessor.mode, masterVol)
@@ -378,7 +380,9 @@ object PlaybackEngine {
                         .getAudioTrack(audioTrackConfig, audioAttributes, audioSessionId)
                         .also { track ->
                             activeAudioTrack = WeakReference(track)
-                            applyStereoBalanceToTrack(track, nativePlayer?.volume ?: 1f)
+                            val vol = lastKnownVolume
+                            applyStereoBalanceToTrack(track, vol)
+                            handler.postDelayed({ applyStereoBalanceToTrack(track, lastKnownVolume) }, 60L)
                         }
                 }
                 .build()
@@ -431,11 +435,19 @@ object PlaybackEngine {
                     }
                     override fun onPlayerError(error: PlaybackException) {
                         val track = _snapshot.value.track
-                        if (track != null && wantsPlay && recoveryCount < 2) {
+                        android.util.Log.w(
+                            "TogetherPlayback",
+                            "Player error code=${error.errorCodeName} tier=$currentTier recovery=$recoveryCount msg=${error.message} cause=${error.cause?.javaClass?.simpleName}:${error.cause?.message}"
+                        )
+                        if (track != null) {
+                            AudioCacheManager.evictKey(AudioCacheManager.buildAudioCacheKey(track.videoId, qualityPreset))
+                        }
+                        if (track != null && wantsPlay && recoveryCount < 3) {
                             recoveryCount++
                             val position = _snapshot.value.positionSec
-                            android.util.Log.i("TogetherPlayback", "Refreshing rejected stream attempt=$recoveryCount")
-                            prepare(track, position, true, firstTier = (currentTier + 1).coerceAtMost(2), resetRecovery = false)
+                            val nextTier = if (currentTier >= 1 && recoveryCount >= 2) 0 else (currentTier + 1) % 3
+                            android.util.Log.i("TogetherPlayback", "Refreshing rejected stream attempt=$recoveryCount nextTier=$nextTier")
+                            prepare(track, position, true, firstTier = nextTier, resetRecovery = false)
                             return
                         }
                         val message = when (error.errorCode) {
@@ -579,6 +591,7 @@ object PlaybackEngine {
     }
     private fun prepare(track: MusicTrack, position: Float, autoplay: Boolean, firstTier: Int = 0, resetRecovery: Boolean = true) {
         if (resetRecovery) recoveryCount = 0
+        fadeJob?.cancel()
         resolving?.cancel()
         val token = ++generation
         wantsPlay = autoplay; pendingPosition = position.coerceAtLeast(0f)
@@ -591,7 +604,7 @@ object PlaybackEngine {
                 ensureActive()
                 if (token != generation) return@launch
                 val ctx = appContext ?: return@launch
-                val factory = AudioCacheManager.createMediaSourceFactory(ctx, streamHttpClient)
+                val factory = AudioCacheManager.createMediaSourceFactory(ctx, streamHttpClient, bypassCache = !resetRecovery)
                 val cacheKey = AudioCacheManager.buildAudioCacheKey(track.videoId, qualityPreset)
                 val audio = factory.createMediaSource(
                     MediaItem.Builder()
@@ -605,18 +618,26 @@ object PlaybackEngine {
                 _snapshot.update { it.copy(audioMime = result.audioMime, bitrateKbps = result.bitrateKbps, isSurround = result.isSurround, durationSec = result.duration.toFloat()) }
                 nativePlayer?.apply {
                     playbackParameters = PlaybackParameters(speedMode.speed, speedMode.pitch)
-                    val initialVol = if (wantsPlay) 0.15f else 1f
+                    val splitEar = channelProcessor.mode == AudioChannelMode.LEFT || channelProcessor.mode == AudioChannelMode.RIGHT
+                    val initialVol = if (wantsPlay && !splitEar) 0.15f else 1f
+                    lastKnownVolume = initialVol
                     volume = initialVol
                     applyStereoBalanceToTrack(masterVol = initialVol)
                     setMediaSource(audio)
                     seekTo((pendingPosition * 1000).toLong())
                     prepare()
                     playWhenReady = wantsPlay
+                    handler.postDelayed({ applyStereoBalanceToTrack(masterVol = lastKnownVolume) }, 60L)
                 }
-                if (wantsPlay) fadeInSmoothly() else applyStereoBalanceToTrack(masterVol = 1f)
+                if (wantsPlay && channelProcessor.mode != AudioChannelMode.LEFT && channelProcessor.mode != AudioChannelMode.RIGHT) {
+                    fadeInSmoothly()
+                } else {
+                    applyStereoBalanceToTrack(masterVol = 1f)
+                }
                 android.util.Log.i("TogetherPlayback", "mode=audio-only audioMime=${result.audioMime} kbps=${result.bitrateKbps} surround=${result.isSurround} videoSource=false")
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
+            catch (e: Throwable) {
+                if (e is VirtualMachineError) throw e
                 if (token == generation) {
                     _snapshot.update { it.copy(isBuffering = false, isPlaying = false, error = if (e is StreamResolutionException) e.message else "Couldn't load the audio stream. Check your connection and retry.") }
                     android.util.Log.w("TogetherPlayback", "Stream resolution failed: ${e.javaClass.simpleName}: ${e.message.orEmpty().replace(Regex("https?://\\S+"), "[url]").take(180)}")
@@ -637,6 +658,7 @@ object PlaybackEngine {
     fun pause() {
         fadeJob?.cancel()
         wantsPlay = false
+        lastKnownVolume = 1f
         nativePlayer?.volume = 1f
         applyStereoBalanceToTrack(masterVol = 1f)
         nativePlayer?.pause()
@@ -654,12 +676,14 @@ object PlaybackEngine {
             val stepDelay = (durationMs / steps).coerceAtLeast(30L)
             for (i in steps - 1 downTo 0) {
                 val vol = (i.toFloat() / steps).coerceIn(0f, 1f)
+                lastKnownVolume = vol
                 player.volume = vol
                 applyStereoBalanceToTrack(masterVol = vol)
                 delay(stepDelay)
             }
             wantsPlay = false
             player.pause()
+            lastKnownVolume = 1f
             player.volume = 1f
             applyStereoBalanceToTrack(masterVol = 1f)
             saveBackgroundCheckpoint()
@@ -672,10 +696,12 @@ object PlaybackEngine {
             for (step in 1..6) {
                 if (!wantsPlay) break
                 val vol = (0.15f + step * (0.85f / 6f)).coerceIn(0.15f, 1f)
+                lastKnownVolume = vol
                 player.volume = vol
                 applyStereoBalanceToTrack(masterVol = vol)
                 delay(65L)
             }
+            lastKnownVolume = 1f
             player.volume = 1f
             delay(40L)
             applyStereoBalanceToTrack(masterVol = 1f)

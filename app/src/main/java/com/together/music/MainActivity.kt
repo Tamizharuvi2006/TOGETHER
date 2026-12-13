@@ -1154,18 +1154,6 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                     }
 
                     (localError ?: connection.error)?.let { AuthErrorBanner(it) }
-
-                    if (BuildConfig.DEBUG) {
-                        OutlinedButton(
-                            onClick = { vm.setDevSoloMode(true) },
-                            enabled = !connection.pairingBusy && !connection.authBusy,
-                            shape = RoundedCornerShape(15.dp),
-                            border = BorderStroke(1.dp, Lavender.copy(alpha = .35f)),
-                            modifier = Modifier.fillMaxWidth().height(50.dp)
-                        ) {
-                            Text("Skip pairing for now", color = Lavender, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                        }
-                    }
                 }
 
                 Text(
@@ -1681,8 +1669,8 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(Icons.Default.Headphones, null, tint = if (playback.headphonesConnected) Mint else Muted, modifier = Modifier.size(15.dp))
-                        val splitText = if (session.myChannel != null && session.partnerChannel != null) {
-                            "You: ${session.myChannel.shortLabel} · ${partner.nickname}: ${session.partnerChannel.shortLabel}"
+                        val splitText = if (session.active && session.partnerChannel != null && state.channelMode != AudioChannelMode.BOTH) {
+                            "You: ${state.channelMode.shortLabel} · ${partner.nickname}: ${session.partnerChannel.shortLabel}"
                         } else {
                             "Audio: ${state.channelMode.label}"
                         }
@@ -1873,7 +1861,7 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                 }
             }
         } else {
-            // Unpaired / Dev Solo Mode Connect screen (no logout clutter)
+            // Unpaired Connect fallback
             Column(Modifier.fillMaxWidth().glass(22).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Connect with your person", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Text(
@@ -1881,20 +1869,6 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                     color = Muted,
                     fontSize = 13.sp
                 )
-                if (BuildConfig.DEBUG && state.devSoloMode) {
-                    Primary("Enter pairing code", Icons.Default.Favorite) {
-                        vm.setDevSoloMode(false)
-                    }
-                    OutlinedButton(
-                        onClick = { showSplitSheet = true },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.Headphones, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Earbud L / R Split (${state.channelMode.label})")
-                    }
-                }
             }
         }
     }
@@ -4700,7 +4674,7 @@ private fun ChannelSplitSheet(
                 )
             }
 
-            if (state.connection.paired && state.pairSession.myChannel != null && state.pairSession.partnerChannel != null) {
+            if (state.connection.paired && state.pairSession.active && state.pairSession.partnerChannel != null && state.channelMode != AudioChannelMode.BOTH) {
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -4710,7 +4684,7 @@ private fun ChannelSplitSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "You: ${state.pairSession.myChannel.label}  ·  $partnerName: ${state.pairSession.partnerChannel.label}",
+                        "You: ${state.channelMode.label}  ·  $partnerName: ${state.pairSession.partnerChannel.label}",
                         color = Lavender,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
@@ -4723,7 +4697,7 @@ private fun ChannelSplitSheet(
                     AudioChannelMode.BOTH to "Both",
                     AudioChannelMode.LEFT to "Left Ear",
                     AudioChannelMode.RIGHT to "Right Ear",
-                    AudioChannelMode.SWAP to "Swap L↔R"
+                    AudioChannelMode.SWAP to "Flip Stereo"
                 ).forEach { (mode, label) ->
                     val selected = state.channelMode == mode
                     Text(
@@ -4753,7 +4727,7 @@ private fun ChannelSplitSheet(
                 ) {
                     Icon(Icons.Default.SwapHoriz, null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Swap L/R")
+                    Text(if (state.connection.paired) "Swap Partner L/R" else "Swap Ear L/R")
                 }
                 Button(
                     onClick = vm::randomizeChannelSplit,

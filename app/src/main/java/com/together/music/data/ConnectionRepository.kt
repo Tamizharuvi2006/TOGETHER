@@ -1384,14 +1384,20 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
 
     override suspend fun leaveSession() {
         val pairId = activePairId ?: return
+        val uid = activeUid
+        val partnerUid = activePartnerUid
         val db = database ?: return
+        val resetChannels = buildMap<String, Any> {
+            if (!uid.isNullOrBlank()) put(uid, AudioChannelMode.BOTH.id)
+            if (!partnerUid.isNullOrBlank()) put(partnerUid, AudioChannelMode.BOTH.id)
+        }
         runCatching {
-            db.getReference("pairs").child(pairId).child("session").updateChildren(
-                mapOf(
-                    "active" to false,
-                    "updatedAt" to ServerValue.TIMESTAMP
-                )
-            ).await()
+            val payload = buildMap<String, Any> {
+                put("active", false)
+                put("updatedAt", ServerValue.TIMESTAMP)
+                if (resetChannels.isNotEmpty()) put("channels", resetChannels)
+            }
+            db.getReference("pairs").child(pairId).child("session").updateChildren(payload).await()
         }
     }
 

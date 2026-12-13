@@ -2,6 +2,8 @@ package com.together.music
 
 import com.together.music.data.MusicTrack
 import com.together.music.data.SharedQueueItem
+import com.together.music.data.AuthUser
+import com.together.music.data.ConnectionState
 import com.together.music.playback.AudioCacheManager
 import com.together.music.playback.AudioChannelMode
 import com.together.music.playback.AudioQualityPreset
@@ -11,8 +13,11 @@ import com.together.music.playback.PlaybackSpeedMode
 import com.together.music.playback.QueueMath
 import com.together.music.playback.downmixFrameToStereoFloat
 import com.together.music.playback.hardwareStereoGains
+import com.together.music.playback.partnerComplementChannel
 import com.together.music.playback.routeStereoFloat
 import com.together.music.playback.routeStereoShort
+import com.together.music.playback.swapSplitEar
+import com.together.music.viewmodel.UiState
 import org.junit.Assert.*
 import org.junit.Test
 import kotlin.random.Random
@@ -135,5 +140,33 @@ class AudioUpgradeTest {
         val rightIso = routeStereoFloat(down6.first, down6.second, AudioChannelMode.RIGHT)
         assertEquals(0f, rightIso.first, 0.0001f)
         assertNotEquals(0f, rightIso.second)
+    }
+
+    @Test fun swapSplitEarAndRequirePairingAfterRegistration() {
+        assertEquals(AudioChannelMode.LEFT, swapSplitEar(AudioChannelMode.BOTH))
+        assertEquals(AudioChannelMode.RIGHT, swapSplitEar(AudioChannelMode.LEFT))
+        assertEquals(AudioChannelMode.LEFT, swapSplitEar(AudioChannelMode.RIGHT))
+        assertEquals(AudioChannelMode.LEFT, swapSplitEar(AudioChannelMode.SWAP))
+
+        assertEquals(AudioChannelMode.RIGHT, partnerComplementChannel(AudioChannelMode.LEFT))
+        assertEquals(AudioChannelMode.LEFT, partnerComplementChannel(AudioChannelMode.RIGHT))
+        assertEquals(AudioChannelMode.BOTH, partnerComplementChannel(AudioChannelMode.BOTH))
+
+        val unpairedWithDevFlag = UiState(
+            connection = ConnectionState(
+                configured = true,
+                authChecked = true,
+                profileLoaded = true,
+                authUser = AuthUser(uid = "u1", displayName = "Test", email = "a@b.com"),
+                paired = false
+            ),
+            devSoloMode = true
+        )
+        assertFalse(unpairedWithDevFlag.canAccessMusic)
+
+        val pairedState = unpairedWithDevFlag.copy(
+            connection = unpairedWithDevFlag.connection.copy(paired = true, pairId = "pair_1")
+        )
+        assertTrue(pairedState.canAccessMusic)
     }
 }

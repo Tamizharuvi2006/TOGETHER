@@ -23,6 +23,8 @@ import com.together.music.playback.QueueMath
 import com.together.music.playback.decodeSavedQueue
 import com.together.music.playback.decodeSavedTrack
 import com.together.music.playback.encodeTrackJson
+import com.together.music.playback.partnerComplementChannel
+import com.together.music.playback.swapSplitEar
 import com.together.music.update.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -111,7 +113,7 @@ data class UiState(
 ) {
     val library: List<MusicTrack> get() = playlists.flatMap { it.tracks }.distinctBy { it.videoId }
     val canAccessMusic: Boolean
-        get() = connection.paired || (BuildConfig.DEBUG && devSoloMode && connection.authUser != null)
+        get() = connection.paired
     val playbackTracks: List<MusicTrack> get() = playlists.firstOrNull { it.id == playbackPlaylistId }?.tracks.orEmpty()
     val hasNextTrack: Boolean
         get() = (if (connection.paired) sharedQueue.isNotEmpty() else queue.isNotEmpty()) ||
@@ -151,7 +153,7 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             val savedDolby = sessionCache.getBoolean("dolby_enabled", true)
             val savedKeepBg = sessionCache.getBoolean("keep_playing_on_close", true)
             UiState(
-                devSoloMode = BuildConfig.DEBUG && sessionCache.getBoolean("dev_solo", false),
+                devSoloMode = false,
                 lowDataPlayback = savedPreset == AudioQualityPreset.SAVER,
                 audioQuality = savedPreset,
                 dolbyEnabled = savedDolby,
@@ -367,16 +369,13 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
                     .putString("audio_quality", preset.id)
                     .putBoolean("dolby_enabled", dolby)
                     .putBoolean("keep_playing_on_close", keepBg)
+                    .remove("dev_solo")
                     .apply()
-                val soloEnabled = BuildConfig.DEBUG && (prefs[booleanPreferencesKey("dev_solo_mode")] == true)
-                if (sessionCache.getBoolean("dev_solo", false) != soloEnabled) {
-                    sessionCache.edit().putBoolean("dev_solo", soloEnabled).apply()
-                }
                 mutable.update {
                     val authName = it.connection.authUser?.displayName
                     it.copy(
                         nickname = authName ?: prefs[stringPreferencesKey("nickname")] ?: "You",
-                        devSoloMode = soloEnabled,
+                        devSoloMode = false,
                         lowDataPlayback = preset == AudioQualityPreset.SAVER,
                         audioQuality = preset,
                         dolbyEnabled = dolby,
@@ -532,14 +531,10 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
     fun setDevSoloMode(enabled: Boolean) {
-        if (!BuildConfig.DEBUG) return
-        sessionCache.edit().putBoolean("dev_solo", enabled).apply()
-        mutable.update { it.copy(devSoloMode = enabled) }
+        sessionCache.edit().remove("dev_solo").apply()
+        mutable.update { it.copy(devSoloMode = false) }
         viewModelScope.launch {
-            getApplication<Application>().preferences.edit {
-                if (enabled) it[booleanPreferencesKey("dev_solo_mode")] = true
-                else it.remove(booleanPreferencesKey("dev_solo_mode"))
-            }
+            getApplication<Application>().preferences.edit { it.remove(booleanPreferencesKey("dev_solo_mode")) }
         }
     }
     fun submitPairingCode(rawCode: String) {
@@ -679,37 +674,57 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     fun leaveSession() {
         lastLocalChannelChangeMs = System.currentTimeMillis()
         PlaybackEngine.setChannelMode(AudioChannelMode.BOTH)
-        mutable.update { it.copy(channelMode = AudioChannelMode.BOTH) }
+        mutable.update {
+            it.copy(
+                channelMode = AudioChannelMode.BOTH,
+                pairSession = it.pairSession.copy(active = false, myChannel = AudioChannelMode.BOTH, partnerChannel = AudioChannelMode.BOTH)
+            )
+        }
         viewModelScope.launch { connections.leaveSession() }
     }
 
     fun setChannelMode(mode: AudioChannelMode) {
         lastLocalChannelChangeMs = System.currentTimeMillis()
         PlaybackEngine.setChannelMode(mode)
-        mutable.update { it.copy(channelMode = mode) }
+        if (mode == AudioChannelMode.BOTH) {
+            resetBothChannels()
+            return
+        }
+        val partnerSide = partnerComplementChannel(mode)
+        mutable.update {
+            it.copy(
+                channelMode = mode,
+                pairSession = if (it.connection.paired) {
+                    it.pairSession.copy(active = true, myChannel = mode, partnerChannel = partnerSide)
+                } else it.pairSession
+            )
+        }
         if (state.value.connection.paired) {
-            val partnerSide = when (mode) {
-                AudioChannelMode.LEFT -> AudioChannelMode.RIGHT
-                AudioChannelMode.RIGHT -> AudioChannelMode.LEFT
-                AudioChannelMode.SWAP -> AudioChannelMode.SWAP
-                AudioChannelMode.BOTH -> AudioChannelMode.BOTH
-            }
-            viewModelScope.launch {
-                connections.publishChannelSplit(mode, partnerSide)
-            }
+            viewModelScope.launch { connections.publishChannelSplit(mode, partnerSide) }
+            showNotice("Split: You ${mode.shortLabel} · Partner ${partnerSide.shortLabel}")
+        } else {
+            showNotice("Audio: ${mode.label}")
         }
     }
 
     fun swapChannelSplit() {
         lastLocalChannelChangeMs = System.currentTimeMillis()
-        val curMine = state.value.channelMode
-        val nextMine = curMine.swapped()
+        val nextMine = swapSplitEar(state.value.channelMode)
+        val nextPartner = partnerComplementChannel(nextMine)
         PlaybackEngine.setChannelMode(nextMine)
-        mutable.update { it.copy(channelMode = nextMine) }
+        mutable.update {
+            it.copy(
+                channelMode = nextMine,
+                pairSession = if (it.connection.paired) {
+                    it.pairSession.copy(active = true, myChannel = nextMine, partnerChannel = nextPartner)
+                } else it.pairSession
+            )
+        }
         if (state.value.connection.paired) {
-            val curPartner = state.value.pairSession.partnerChannel
-            val nextPartner = curPartner?.swapped() ?: nextMine.swapped()
             viewModelScope.launch { connections.publishChannelSplit(nextMine, nextPartner) }
+            showNotice("Swapped: You ${nextMine.shortLabel} · Partner ${nextPartner.shortLabel}")
+        } else {
+            showNotice("Audio: ${nextMine.label}")
         }
     }
 
@@ -719,18 +734,38 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         val mySide = if (leftFirst) AudioChannelMode.LEFT else AudioChannelMode.RIGHT
         val partnerSide = if (leftFirst) AudioChannelMode.RIGHT else AudioChannelMode.LEFT
         PlaybackEngine.setChannelMode(mySide)
-        mutable.update { it.copy(channelMode = mySide) }
+        mutable.update {
+            it.copy(
+                channelMode = mySide,
+                pairSession = if (it.connection.paired) {
+                    it.pairSession.copy(active = true, myChannel = mySide, partnerChannel = partnerSide)
+                } else it.pairSession
+            )
+        }
         if (state.value.connection.paired) {
             viewModelScope.launch { connections.publishChannelSplit(mySide, partnerSide) }
+            showNotice("Split: You ${mySide.shortLabel} · Partner ${partnerSide.shortLabel}")
+        } else {
+            showNotice("Audio: ${mySide.label}")
         }
     }
 
     fun resetBothChannels() {
         lastLocalChannelChangeMs = System.currentTimeMillis()
         PlaybackEngine.setChannelMode(AudioChannelMode.BOTH)
-        mutable.update { it.copy(channelMode = AudioChannelMode.BOTH) }
+        mutable.update {
+            it.copy(
+                channelMode = AudioChannelMode.BOTH,
+                pairSession = if (it.connection.paired) {
+                    it.pairSession.copy(active = false, myChannel = AudioChannelMode.BOTH, partnerChannel = AudioChannelMode.BOTH)
+                } else it.pairSession
+            )
+        }
         if (state.value.connection.paired) {
-            viewModelScope.launch { connections.publishChannelSplit(AudioChannelMode.BOTH, AudioChannelMode.BOTH) }
+            viewModelScope.launch { connections.leaveSession() }
+            showNotice("Stereo restored on both phones")
+        } else {
+            showNotice("Audio: Both ears (Stereo)")
         }
     }
 

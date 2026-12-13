@@ -27,6 +27,19 @@ enum class AudioChannelMode(val id: String, val shortLabel: String, val label: S
     }
 }
 
+internal fun swapSplitEar(current: AudioChannelMode): AudioChannelMode = when (current) {
+    AudioChannelMode.LEFT -> AudioChannelMode.RIGHT
+    AudioChannelMode.RIGHT -> AudioChannelMode.LEFT
+    AudioChannelMode.BOTH, AudioChannelMode.SWAP -> AudioChannelMode.LEFT
+}
+
+internal fun partnerComplementChannel(mySide: AudioChannelMode): AudioChannelMode = when (mySide) {
+    AudioChannelMode.LEFT -> AudioChannelMode.RIGHT
+    AudioChannelMode.RIGHT -> AudioChannelMode.LEFT
+    AudioChannelMode.SWAP -> AudioChannelMode.SWAP
+    AudioChannelMode.BOTH -> AudioChannelMode.BOTH
+}
+
 internal fun routeStereoShort(left: Short, right: Short, mode: AudioChannelMode): Pair<Short, Short> = when (mode) {
     AudioChannelMode.BOTH -> left to right
     AudioChannelMode.SWAP -> right to left

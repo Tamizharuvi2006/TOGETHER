@@ -44,8 +44,15 @@ object AudioCacheManager {
         }.getOrNull()
     }
 
-    fun createMediaSourceFactory(context: Context, upstreamClient: OkHttpClient): DefaultMediaSourceFactory {
+    fun createMediaSourceFactory(
+        context: Context,
+        upstreamClient: OkHttpClient,
+        bypassCache: Boolean = false
+    ): DefaultMediaSourceFactory {
         val upstreamFactory = OkHttpDataSource.Factory(upstreamClient).setUserAgent("Mozilla/5.0")
+        if (bypassCache) {
+            return DefaultMediaSourceFactory(upstreamFactory)
+        }
         val cache = getOrCreateCache(context)
         if (cache == null) {
             return DefaultMediaSourceFactory(upstreamFactory)
@@ -55,6 +62,11 @@ object AudioCacheManager {
             .setUpstreamDataSourceFactory(upstreamFactory)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         return DefaultMediaSourceFactory(cacheDataSourceFactory)
+    }
+
+    @Synchronized
+    fun evictKey(key: String) {
+        runCatching { simpleCache?.removeResource(key) }
     }
 
     @Synchronized

@@ -116,10 +116,11 @@ class StreamResolver {
                     android.util.Log.i("TogetherPlayback", "Resolved audio-only via tier=$tier mime=${result.audioMime} kbps=${result.bitrateKbps} surround=${result.isSurround}")
                     return@withLock result
                 } catch (e: CancellationException) { throw e }
-                catch (e: Exception) {
+                catch (e: Throwable) {
+                    if (e is VirtualMachineError) throw e
                     val message = e.message.orEmpty().lowercase()
                     if (listOf("sign in", "login", "log in", "age-restricted").any { message.contains(it) }) loginFailures++
-                    android.util.Log.w("TogetherPlayback", "Extractor tier=$tier failed: ${e.javaClass.simpleName}")
+                    android.util.Log.w("TogetherPlayback", "Extractor tier=$tier failed: ${e.javaClass.simpleName}: ${e.message}")
                 }
             }
             throw StreamResolutionException(signInRequired = loginFailures > 0)
