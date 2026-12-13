@@ -18,6 +18,10 @@ import java.util.concurrent.TimeUnit
 
 private const val GITHUB_LATEST_RELEASE_API =
     "https://api.github.com/repos/Tamizharuvi2006/TOGETHER/releases/latest"
+private const val GITHUB_LATEST_RELEASE_WEB =
+    "https://github.com/Tamizharuvi2006/TOGETHER/releases/latest"
+private const val GITHUB_LATEST_APK_DIRECT =
+    "https://github.com/Tamizharuvi2006/TOGETHER/releases/latest/download/TOGETHER.apk"
 private const val UPDATES_DIR_NAME = "updates"
 private const val MIN_VALID_APK_BYTES = 1_000_000L
 
@@ -122,6 +126,14 @@ fun parseLatestReleaseJson(jsonText: String, currentVersion: String): AppRelease
     )
 }
 
+fun parseReleaseTagFromRedirectUrl(finalUrl: String): String? {
+    val clean = finalUrl.substringBefore('?').substringBefore('#').trimEnd('/')
+    val marker = "/releases/tag/"
+    val idx = clean.indexOf(marker)
+    if (idx < 0) return null
+    return clean.substring(idx + marker.length).substringBefore('/').takeIf { it.isNotBlank() }
+}
+
 object AppUpdater {
     private val apiClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -146,13 +158,48 @@ object AppUpdater {
                 .header("User-Agent", "TOGETHER-Android/$currentVersion")
                 .build()
             apiClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    error("Update check failed (${response.code}).")
+                if (response.isSuccessful) {
+                    val body = response.body.string()
+                    return@withContext parseLatestReleaseJson(body, currentVersion)
                 }
-                val body = response.body.string()
-                parseLatestReleaseJson(body, currentVersion)
+                if (response.code == 403 || response.code == 429) {
+                    return@withContext checkForUpdateViaWebRedirect(currentVersion)
+                }
+                error("Update check failed (${response.code}).")
             }
         }
+
+    private fun checkForUpdateViaWebRedirect(currentVersion: String): AppReleaseInfo? {
+        val tagReq = Request.Builder()
+            .url(GITHUB_LATEST_RELEASE_WEB)
+            .head()
+            .header("User-Agent", "TOGETHER-Android/$currentVersion")
+            .build()
+        val tagName = apiClient.newCall(tagReq).execute().use { resp ->
+            if (!resp.isSuccessful) error("Update check failed (${resp.code}).")
+            parseReleaseTagFromRedirectUrl(resp.request.url.toString())
+        } ?: return null
+
+        if (!isRemoteVersionNewer(currentVersion, tagName)) return null
+        val apkUrl = "https://github.com/Tamizharuvi2006/TOGETHER/releases/download/$tagName/TOGETHER.apk"
+        val apkReq = Request.Builder()
+            .url(apkUrl)
+            .head()
+            .header("User-Agent", "TOGETHER-Android/$currentVersion")
+            .build()
+        val size = apiClient.newCall(apkReq).execute().use { resp ->
+            if (!resp.isSuccessful) 0L else resp.header("Content-Length")?.toLongOrNull() ?: 0L
+        }
+        val finalUrl = if (size > 0L) apkUrl else GITHUB_LATEST_APK_DIRECT
+        return AppReleaseInfo(
+            versionName = tagName.removePrefix("v").removePrefix("V"),
+            tagName = tagName,
+            notes = "",
+            apkUrl = finalUrl,
+            apkSizeBytes = size,
+            htmlUrl = "$GITHUB_LATEST_RELEASE_WEB"
+        )
+    }
 
     suspend fun downloadUpdateApk(
         context: Context,

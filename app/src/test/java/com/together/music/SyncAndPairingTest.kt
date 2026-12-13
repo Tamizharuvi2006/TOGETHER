@@ -135,6 +135,9 @@ class SyncAndPairingTest {
         assertTrue(pairNode.getJSONObject("session").getString(".validate").contains("'active'"))
         assertTrue(pairNode.getJSONObject("activity").getJSONObject("\$memberUid").getString(".write").contains("auth.uid === \$memberUid"))
         assertTrue(pairNode.getJSONObject("chat").getJSONObject("\$msgId").getString(".validate").contains("senderUid"))
+        assertTrue(pairNode.getJSONObject("reaction").getString(".validate").contains("emoji"))
+        assertTrue(pairNode.getJSONObject("favorites").getJSONObject("\$videoId").getString(".validate").contains("addedBy"))
+        assertTrue(pairNode.getJSONObject("stats").getString(".validate").contains("minutesTogether"))
     }
 
     @Test fun globalAndRegionalTrendingFilterSupportsGlobalAndRegionalTracks() {

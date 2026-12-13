@@ -15,13 +15,17 @@ import com.together.music.data.SessionInvite
 
 object InviteNotifier {
     const val PLAYBACK_CHANNEL_ID = "together_playback"
-    const val CHANNEL_ID = "together_invites"
+    const val CHANNEL_ID = "together_duo_calls"
+    const val LEGACY_INVITE_CHANNEL_ID = "together_invites"
     const val CHAT_CHANNEL_ID = "together_chat"
+    const val UPDATE_CHANNEL_ID = "together_updates"
     const val NOTIFICATION_ID = 9012
     const val CHAT_NOTIFICATION_ID = 9013
+    const val UPDATE_NOTIFICATION_ID = 9014
     const val ACTION_OPEN_CONNECT = "com.together.music.ACTION_OPEN_CONNECT"
     const val ACTION_ACCEPT_INVITE = "com.together.music.ACTION_ACCEPT_INVITE"
     const val ACTION_DECLINE_INVITE = "com.together.music.ACTION_DECLINE_INVITE"
+    const val ACTION_OPEN_UPDATES = "com.together.music.ACTION_OPEN_UPDATES"
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -43,11 +47,13 @@ object InviteNotifier {
                 nm.createNotificationChannel(
                     NotificationChannel(
                         CHANNEL_ID,
-                        "Listening invites",
+                        "Music Duo Calls",
                         NotificationManager.IMPORTANCE_HIGH
                     ).apply {
-                        description = "Alerts when your partner invites you to listen together"
+                        description = "High-priority alerts when your music duo calls you to listen"
                         enableVibration(true)
+                        vibrationPattern = longArrayOf(0, 280, 140, 280)
+                        lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
                     }
                 )
             }
@@ -60,6 +66,17 @@ object InviteNotifier {
                     ).apply {
                         description = "Chat messages and shared songs from your partner"
                         enableVibration(true)
+                    }
+                )
+            }
+            if (nm.getNotificationChannel(UPDATE_CHANNEL_ID) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        UPDATE_CHANNEL_ID,
+                        "App Updates",
+                        NotificationManager.IMPORTANCE_DEFAULT
+                    ).apply {
+                        description = "Notifies when a new TOGETHER app update is available"
                     }
                 )
             }
@@ -76,7 +93,9 @@ object InviteNotifier {
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return true
-            val inviteImportance = nm.getNotificationChannel(CHANNEL_ID)?.importance ?: NotificationManager.IMPORTANCE_HIGH
+            val inviteImportance = nm.getNotificationChannel(CHANNEL_ID)?.importance
+                ?: nm.getNotificationChannel(LEGACY_INVITE_CHANNEL_ID)?.importance
+                ?: NotificationManager.IMPORTANCE_HIGH
             val chatImportance = nm.getNotificationChannel(CHAT_CHANNEL_ID)?.importance ?: NotificationManager.IMPORTANCE_HIGH
             if (inviteImportance == NotificationManager.IMPORTANCE_NONE && chatImportance == NotificationManager.IMPORTANCE_NONE) {
                 return false
@@ -87,14 +106,13 @@ object InviteNotifier {
 
     @Volatile private var lastInviteId: String? = null
     @Volatile private var lastChatMsgId: String? = null
+    @Volatile private var lastNotifiedUpdateVersion: String? = null
     private var initialChatSynced = false
 
     fun showInviteNotification(context: Context, invite: SessionInvite) {
         if (invite.inviteId.isBlank() || invite.inviteId == lastInviteId) return
         lastInviteId = invite.inviteId
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
+        if (!hasNotificationPermission(context)) return
         ensureChannels(context)
         val openIntent = Intent(context, MainActivity::class.java).apply {
             action = ACTION_OPEN_CONNECT
@@ -113,25 +131,56 @@ object InviteNotifier {
         val acceptPending = PendingIntent.getActivity(context, 102, acceptIntent, flags)
         val declinePending = PendingIntent.getActivity(context, 103, declineIntent, flags)
 
+        val callerName = invite.fromName.trim().ifBlank { "Partner" }
+        val titleText = "Your music duo $callerName calls you"
         val bodyText = if (invite.trackTitle.isNotBlank()) {
-            "${invite.fromName} is listening to \"${invite.trackTitle}\" — tap to join"
+            "$callerName wants to play \"${invite.trackTitle}\" with you · Tap Accept"
         } else {
-            "${invite.fromName} invited you to listen together"
+            "$callerName is waiting in TOGETHER · Tap Accept to listen together"
         }
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notif_wave)
-            .setContentTitle("${invite.fromName} invited you")
+            .setContentTitle(titleText)
             .setContentText(bodyText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(openPending)
             .addAction(0, "Accept", acceptPending)
             .addAction(0, "Decline", declinePending)
             .build()
 
-        runCatching { NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification) }
+        runCatching { postSafely(context, NOTIFICATION_ID, notification) }
+    }
+
+    fun showAppUpdateNotification(context: Context, versionName: String) {
+        if (versionName.isBlank() || versionName == lastNotifiedUpdateVersion) return
+        lastNotifiedUpdateVersion = versionName
+        if (!hasNotificationPermission(context)) return
+        ensureChannels(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_OPEN_UPDATES
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            context,
+            105,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notif_wave)
+            .setContentTitle("TOGETHER v$versionName update ready")
+            .setContentText("Tap to download and install the newest features.")
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        runCatching { postSafely(context, UPDATE_NOTIFICATION_ID, notification) }
     }
 
     fun syncLatestChatId(latestMsgId: String?) {
@@ -159,9 +208,7 @@ object InviteNotifier {
     }
 
     fun showChatNotification(context: Context, senderName: String, messageText: String) {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
+        if (!hasNotificationPermission(context)) return
         ensureChannels(context)
         val openIntent = Intent(context, MainActivity::class.java).apply {
             action = ACTION_OPEN_CONNECT
@@ -179,11 +226,23 @@ object InviteNotifier {
             .setContentText(messageText)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true)
             .setContentIntent(openPending)
             .build()
 
-        runCatching { NotificationManagerCompat.from(context).notify(CHAT_NOTIFICATION_ID, notification) }
+        runCatching { postSafely(context, CHAT_NOTIFICATION_ID, notification) }
+    }
+
+    private fun postSafely(context: Context, id: Int, notification: android.app.Notification) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        try {
+            NotificationManagerCompat.from(context).notify(id, notification)
+        } catch (_: SecurityException) {
+            // Permission revoked concurrently while posting notification.
+        }
     }
 
     fun dismissInviteNotification(context: Context, resetId: Boolean = false) {

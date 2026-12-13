@@ -24,6 +24,7 @@ import com.together.music.update.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 enum class RepeatMode { OFF, ALL, ONE }
@@ -72,6 +73,11 @@ data class UiState(
     val pairSession: PairSessionState = PairSessionState(),
     val partnerActivity: PartnerActivity = PartnerActivity(),
     val chatMessages: List<ChatMessage> = emptyList(),
+    val liveReaction: LiveReaction? = null,
+    val sharedFavorites: List<SharedFavorite> = emptyList(),
+    val pairStats: PairListeningStats = PairListeningStats(),
+    val sleepTimerRemainingSec: Int = 0,
+    val sleepAfterCurrentSong: Boolean = false,
     val trendingRegion: TrendingRegion = TrendingRegion.GLOBAL_AND_INDIA,
     val trendingTracks: List<MusicTrack> = emptyList(),
     val trendingLoading: Boolean = false,
@@ -108,6 +114,16 @@ data class UiState(
         get() = (if (connection.paired) sharedQueue.isNotEmpty() else queue.isNotEmpty()) ||
             nextLibraryTrack(playbackTracks, current?.videoId) != null ||
             (playbackTracks.size > 1 && (shuffle || repeatMode == RepeatMode.ALL))
+    val sleepTimerLabel: String
+        get() = when {
+            sleepAfterCurrentSong -> "End of song"
+            sleepTimerRemainingSec > 0 -> {
+                val mins = sleepTimerRemainingSec / 60
+                val secs = sleepTimerRemainingSec % 60
+                String.format(Locale.US, "%d:%02d", mins, secs)
+            }
+            else -> ""
+        }
 }
 
 class TogetherViewModel(app: Application) : AndroidViewModel(app) {
@@ -153,6 +169,8 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     private var mixJob: Job? = null
     private var radioJob: Job? = null
     private var updateJob: Job? = null
+    private var sleepTimerJob: Job? = null
+    private var duoSecondsAccum = 0
     private val mixCache = LinkedHashMap<String, Pair<Long, List<MusicTrack>>>()
     private var currentSyncState = PlaybackState()
     private var lastLocalCommandId: String? = null
@@ -167,7 +185,11 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             onPrevious = { previous() },
             onTrackEnded = {
                 val snap = state.value
-                if (snap.repeatMode == RepeatMode.ONE) {
+                if (snap.sleepAfterCurrentSong) {
+                    cancelSleepTimer()
+                    PlaybackEngine.fadeOutAndPause(800L)
+                    snap.current?.let { publishPlaybackState(it, isPlaying = false, positionMs = 0L) }
+                } else if (snap.repeatMode == RepeatMode.ONE) {
                     seekTo(0f)
                     PlaybackEngine.play()
                     snap.current?.let { publishPlaybackState(it, isPlaying = true, positionMs = 0L) }
@@ -271,6 +293,24 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
+        viewModelScope.launch {
+            connections.liveReaction.collect { reaction ->
+                mutable.update { it.copy(liveReaction = reaction) }
+            }
+        }
+
+        viewModelScope.launch {
+            connections.sharedFavorites.collect { favs ->
+                mutable.update { it.copy(sharedFavorites = favs) }
+            }
+        }
+
+        viewModelScope.launch {
+            connections.pairStats.collect { stats ->
+                mutable.update { it.copy(pairStats = stats) }
+            }
+        }
+
         // Periodic drift correction, low-frequency playback position heartbeat while paired, and local checkpointing.
         viewModelScope.launch {
             while (isActive) {
@@ -279,6 +319,13 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
                 val snap = playback.value
                 if (ui.current != null && snap.isPlaying) {
                     persistPlaybackCheckpoint(snap.positionSec)
+                }
+                if (ui.connection.paired && ui.connection.connectedUser?.online == true && snap.isPlaying) {
+                    duoSecondsAccum += 3
+                    if (duoSecondsAccum >= 60) {
+                        duoSecondsAccum -= 60
+                        connections.incrementPairStats(addMinutes = 1L, addSongs = 0L)
+                    }
                 }
                 if (ui.connection.paired && ui.current != null && snap.isPlaying && currentSyncState.playing) {
                     val now = System.currentTimeMillis()
@@ -500,8 +547,108 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
     fun unlinkPair() { viewModelScope.launch { connections.unlinkPair() } }
 
     fun sendSessionInvite() {
+        val partner = state.value.connection.connectedUser
         val title = state.value.current?.title.orEmpty()
-        viewModelScope.launch { connections.sendSessionInvite(title) }
+        viewModelScope.launch {
+            connections.sendSessionInvite(title)
+            val note = when {
+                partner == null -> "Invite sent."
+                partner.online -> "Calling ${partner.nickname}…"
+                else -> "Call queued for ${partner.nickname} when their phone checks in."
+            }
+            mutable.update { it.copy(syncNotice = note) }
+        }
+    }
+
+    fun sendReaction(emoji: String) {
+        val videoId = state.value.current?.videoId.orEmpty()
+        viewModelScope.launch { connections.sendReaction(emoji, videoId) }
+    }
+
+    fun toggleSharedFavorite(track: MusicTrack) {
+        if (!state.value.connection.paired) {
+            requestSave(track)
+            return
+        }
+        viewModelScope.launch {
+            val saved = connections.toggleSharedFavorite(track)
+            mutable.update {
+                it.copy(syncNotice = if (saved) "Saved to Our Favorites ♡" else "Removed from Our Favorites")
+            }
+        }
+    }
+
+    fun playSharedFavorites(startTrack: MusicTrack? = null) {
+        val tracks = state.value.sharedFavorites.map {
+            MusicTrack(it.videoId, it.title, it.channel, it.thumbnailUrl, durationText = it.durationText)
+        }
+        if (tracks.isEmpty()) return
+        val start = startTrack?.let { target -> tracks.indexOfFirst { it.videoId == target.videoId }.takeIf { it >= 0 } } ?: 0
+        val head = tracks[start]
+        val rest = tracks.drop(start + 1)
+        if (state.value.connection.paired) {
+            mutable.update { it.copy(playbackPlaylistId = null) }
+            play(head, playlistId = null, autoSuggestUpNext = false)
+            if (rest.isNotEmpty()) {
+                viewModelScope.launch {
+                    rest.take(15).forEach { connections.addQueueItem(it) }
+                }
+            }
+        } else {
+            mutable.update { it.copy(queue = rest, playbackPlaylistId = null) }
+            play(head, playlistId = null, autoSuggestUpNext = false)
+        }
+    }
+
+    fun tuneInPartner() {
+        val act = state.value.partnerActivity
+        val videoId = act.videoId.trim()
+        if (videoId.isBlank()) return
+        val remote = connections.sharedPlayback.value
+        if (remote != null && remote.videoId == videoId) {
+            applyRemotePlaybackRecord(remote)
+            mutable.update { it.copy(playerOpenSignal = it.playerOpenSignal + 1) }
+            return
+        }
+        val track = MusicTrack(
+            videoId = videoId,
+            title = act.title.ifBlank { "Listening together" },
+            channel = state.value.connection.connectedUser?.nickname ?: "Partner"
+        )
+        play(track, autoSuggestUpNext = false)
+        mutable.update { it.copy(playerOpenSignal = it.playerOpenSignal + 1) }
+    }
+
+    fun setSleepTimer(minutes: Int, afterCurrentSong: Boolean = false) {
+        sleepTimerJob?.cancel()
+        if (minutes <= 0 && !afterCurrentSong) {
+            cancelSleepTimer()
+            return
+        }
+        if (afterCurrentSong) {
+            mutable.update { it.copy(sleepAfterCurrentSong = true, sleepTimerRemainingSec = 0, syncNotice = "Stops after this song") }
+            return
+        }
+        val totalSec = minutes * 60
+        mutable.update { it.copy(sleepAfterCurrentSong = false, sleepTimerRemainingSec = totalSec, syncNotice = "Sleep timer set for ${minutes}m") }
+        sleepTimerJob = viewModelScope.launch {
+            var remaining = totalSec
+            while (remaining > 0 && isActive) {
+                delay(1000L)
+                remaining--
+                mutable.update { it.copy(sleepTimerRemainingSec = remaining) }
+            }
+            if (isActive) {
+                cancelSleepTimer()
+                PlaybackEngine.fadeOutAndPause(1400L)
+                state.value.current?.let { publishPlaybackState(it, isPlaying = false, positionMs = (playback.value.positionSec * 1000f).toLong()) }
+            }
+        }
+    }
+
+    fun cancelSleepTimer() {
+        sleepTimerJob?.cancel()
+        mutable.update { it.copy(sleepAfterCurrentSong = false, sleepTimerRemainingSec = 0) }
     }
 
     fun respondToInvite(accept: Boolean) {
@@ -993,6 +1140,9 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         PlaybackEngine.loadAndPlay(getApplication(), track)
         publishPlaybackState(track, isPlaying = true, positionMs = 0L)
         reportActivity("listening", title = track.title, videoId = track.videoId)
+        if (state.value.connection.paired && state.value.connection.connectedUser?.online == true) {
+            viewModelScope.launch { connections.incrementPairStats(addMinutes = 0L, addSongs = 1L) }
+        }
         syncQueueAvailability()
         persistPlaybackCheckpoint(0f)
         if (autoSuggestUpNext && !state.value.connection.paired) {
@@ -1188,6 +1338,9 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             PlaybackEngine.loadAndPlay(getApplication(), track)
             publishPlaybackState(track, isPlaying = true, positionMs = 0L)
             persistPlaybackCheckpoint(0f)
+            if (state.value.connection.paired && state.value.connection.connectedUser?.online == true) {
+                viewModelScope.launch { connections.incrementPairStats(addMinutes = 0L, addSongs = 1L) }
+            }
             if (!state.value.connection.paired && state.value.queue.size <= 2) {
                 loadAutoUpNext(track, clearExisting = false)
             }
@@ -1231,6 +1384,9 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val release = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME)
                 if (release != null) {
+                    if (!manual) {
+                        InviteNotifier.showAppUpdateNotification(getApplication(), release.versionName)
+                    }
                     appUpdateMutable.update {
                         it.copy(
                             phase = UpdatePhase.AVAILABLE,

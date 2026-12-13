@@ -75,6 +75,7 @@ object PlaybackEngine {
     private var deviceCallbackRegistered = false
     private var resolving: Job? = null
     private var detachedRadioJob: Job? = null
+    private var fadeJob: Job? = null
     private var generation = 0L
     private var wantsPlay = false
     private var foreground = true
@@ -178,6 +179,11 @@ object PlaybackEngine {
         val prefs = appContext?.getSharedPreferences("together_session_cache", Context.MODE_PRIVATE)
         if (prefs != null) {
             keepPlayingOnClose = prefs.getBoolean("keep_playing_on_close", true)
+            if (_snapshot.value.track == null) {
+                decodeSavedTrack(prefs.getString("last_track_json", null))?.let { savedTrack ->
+                    restoreLastTrack(context, savedTrack, prefs.getFloat("last_pos_sec", 0f))
+                }
+            }
         }
         val hp = detectHeadphonesConnected(context)
         _snapshot.update { it.copy(headphonesConnected = hp, channelMode = channelProcessor.mode) }
@@ -396,7 +402,14 @@ object PlaybackEngine {
                 currentTier = result.tier
                 if (result.title.isNotBlank()) metadataHandler?.invoke(track.videoId, result.title, result.artist)
                 _snapshot.update { it.copy(audioMime = result.audioMime, bitrateKbps = result.bitrateKbps, isSurround = result.isSurround, durationSec = result.duration.toFloat()) }
-                nativePlayer?.apply { setMediaSource(audio); seekTo((pendingPosition * 1000).toLong()); prepare(); playWhenReady = wantsPlay }
+                nativePlayer?.apply {
+                    volume = if (wantsPlay) 0.15f else 1f
+                    setMediaSource(audio)
+                    seekTo((pendingPosition * 1000).toLong())
+                    prepare()
+                    playWhenReady = wantsPlay
+                }
+                if (wantsPlay) fadeInSmoothly()
                 android.util.Log.i("TogetherPlayback", "mode=audio-only audioMime=${result.audioMime} kbps=${result.bitrateKbps} surround=${result.isSurround} videoSource=false")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -417,8 +430,40 @@ object PlaybackEngine {
         }
         nativePlayer?.play()
     }
-    fun pause() { wantsPlay = false; nativePlayer?.pause() }
+    fun pause() { fadeJob?.cancel(); wantsPlay = false; nativePlayer?.volume = 1f; nativePlayer?.pause() }
     fun pauseFromSync() = pause()
+    fun fadeOutAndPause(durationMs: Long = 1200L) {
+        fadeJob?.cancel()
+        val player = nativePlayer
+        if (player == null || !wantsPlay) {
+            pause()
+            return
+        }
+        fadeJob = scope.launch {
+            val steps = 12
+            val stepDelay = (durationMs / steps).coerceAtLeast(30L)
+            for (i in steps - 1 downTo 0) {
+                player.volume = (i.toFloat() / steps).coerceIn(0f, 1f)
+                delay(stepDelay)
+            }
+            wantsPlay = false
+            player.pause()
+            player.volume = 1f
+            saveBackgroundCheckpoint()
+        }
+    }
+    private fun fadeInSmoothly() {
+        fadeJob?.cancel()
+        val player = nativePlayer ?: return
+        fadeJob = scope.launch {
+            for (step in 1..6) {
+                if (!wantsPlay) break
+                player.volume = (0.15f + step * (0.85f / 6f)).coerceIn(0.15f, 1f)
+                delay(65L)
+            }
+            player.volume = 1f
+        }
+    }
     fun togglePlayPause() { if (wantsPlay) pause() else play() }
     fun playFromExternalControl() {
         val posMs = (_snapshot.value.positionSec * 1000f).toLong().coerceAtLeast(0L)

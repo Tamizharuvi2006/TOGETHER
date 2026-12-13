@@ -154,7 +154,8 @@ class MainActivity : ComponentActivity() {
             }
             InviteNotifier.ACTION_ACCEPT_INVITE,
             InviteNotifier.ACTION_DECLINE_INVITE,
-            InviteNotifier.ACTION_OPEN_CONNECT -> {
+            InviteNotifier.ACTION_OPEN_CONNECT,
+            InviteNotifier.ACTION_OPEN_UPDATES -> {
                 pendingInviteAction.value = intent.action
             }
         }
@@ -230,6 +231,10 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                 }
                 InviteNotifier.ACTION_DECLINE_INVITE -> vm.respondToInvite(false)
                 InviteNotifier.ACTION_OPEN_CONNECT -> tab = "Connect"
+                InviteNotifier.ACTION_OPEN_UPDATES -> {
+                    settings = true
+                    vm.checkForAppUpdate(manual = true)
+                }
             }
             onConsumeInviteAction()
         }
@@ -1546,19 +1551,19 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                                     .clip(CircleShape)
                                     .background(if (pendingOutgoing) Panel else Lavender)
                                     .border(.8.dp, if (pendingOutgoing) Lavender.copy(alpha = .4f) else Color.Transparent, CircleShape)
-                                    .clickable(enabled = !pendingOutgoing) { vm.sendSessionInvite() }
+                                    .clickable { vm.sendSessionInvite() }
                                     .padding(horizontal = 14.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 Icon(
-                                    if (pendingOutgoing) Icons.Default.HourglassTop else Icons.Default.NotificationsActive,
+                                    Icons.Default.NotificationsActive,
                                     null,
                                     tint = if (pendingOutgoing) Lavender else Background,
                                     modifier = Modifier.size(15.dp)
                                 )
                                 Text(
-                                    if (pendingOutgoing) "Invited" else "Invite",
+                                    if (pendingOutgoing) "Ring again" else "Invite",
                                     color = if (pendingOutgoing) Lavender else Background,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold
@@ -1625,7 +1630,44 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                         Text(activityText, color = Lavender, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                         if (act.status == "searching") {
                             Text("View", color = Mint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        } else if (act.status == "listening" && act.videoId.isNotBlank()) {
+                            Text(
+                                "Tune in",
+                                color = Background,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Mint)
+                                    .clickable { vm.tuneInPartner() }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
                         }
+                    }
+                }
+
+                if (state.pairStats.songsTogether > 0L || state.pairStats.minutesTogether > 0L) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Background.copy(alpha = .45f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Together stats",
+                            color = Muted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            "${state.pairStats.songsTogether} songs · ${state.pairStats.minutesTogether}m listened",
+                            color = Lavender,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
 
@@ -1747,6 +1789,27 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                             }
                         }
                     }
+                }
+            }
+
+            // Quick cute message chips above input
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(listOf("Miss u ♡", "Play my song", "Come listen", "Sleepy rn 🌙", "Love this!")) { chip ->
+                    Text(
+                        chip,
+                        color = Lavender,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Panel)
+                            .border(.8.dp, Lavender.copy(alpha = .28f), CircleShape)
+                            .clickable { vm.sendChatMessage(chip) }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
                 }
             }
 
@@ -2452,8 +2515,10 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
     var showLyrics by remember { mutableStateOf(false) }
     var soundControls by remember { mutableStateOf(false) }
     var splitSheet by remember { mutableStateOf(false) }
+    var sleepSheet by remember { mutableStateOf(false) }
     if (soundControls) SoundControlsSheet { soundControls = false }
     if (splitSheet) ChannelSplitSheet(state = state, playback = playback, vm = vm, onDismiss = { splitSheet = false })
+    if (sleepSheet) SleepTimerSheet(state = state, vm = vm, onDismiss = { sleepSheet = false })
     var seeking by remember { mutableStateOf(false) }
     var dragPosition by remember { mutableFloatStateOf(0f) }
     val position = if (seeking) dragPosition else playback.positionSec
@@ -2592,6 +2657,91 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                     CircularProgressIndicator(Modifier.size(14.dp), color = Mint, strokeWidth = 2.dp)
                     Text("Buffering · waiting for the connection", color = Mint, fontSize = 11.sp)
                 }
+                if (state.connection.paired) {
+                    val activeReaction = state.liveReaction?.takeIf {
+                        System.currentTimeMillis() - it.sentAt < 25_000L || it.sentAt == 0L
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (activeReaction != null) {
+                            Text(
+                                "${activeReaction.senderName.ifBlank { "Partner" }} reacted ${activeReaction.emoji}",
+                                color = Rose,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            listOf("♡", "🔥", "🥹", "💃").forEach { emoji ->
+                                Text(
+                                    emoji,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = .09f))
+                                        .border(.8.dp, Color.White.copy(alpha = .14f), CircleShape)
+                                        .clickable { vm.sendReaction(emoji) }
+                                        .padding(horizontal = 11.dp, vertical = 5.dp)
+                                )
+                            }
+                            Spacer(Modifier.weight(1f))
+                            val timerLabel = state.sleepTimerLabel
+                            Row(
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(if (timerLabel.isNotBlank()) Mint.copy(alpha = .18f) else Color.White.copy(alpha = .09f))
+                                    .border(.8.dp, if (timerLabel.isNotBlank()) Mint.copy(alpha = .5f) else Color.White.copy(alpha = .14f), CircleShape)
+                                    .clickable { sleepSheet = true }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Bedtime,
+                                    "Sleep timer",
+                                    tint = if (timerLabel.isNotBlank()) Mint else Color.White.copy(alpha = .85f),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    timerLabel.ifBlank { "Sleep" },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (timerLabel.isNotBlank()) Mint else Color.White.copy(alpha = .88f)
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    val timerLabel = state.sleepTimerLabel
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        Row(
+                            Modifier
+                                .clip(CircleShape)
+                                .background(if (timerLabel.isNotBlank()) Mint.copy(alpha = .18f) else Color.White.copy(alpha = .09f))
+                                .border(.8.dp, if (timerLabel.isNotBlank()) Mint.copy(alpha = .5f) else Color.White.copy(alpha = .14f), CircleShape)
+                                .clickable { sleepSheet = true }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Bedtime,
+                                "Sleep timer",
+                                tint = if (timerLabel.isNotBlank()) Mint else Color.White.copy(alpha = .85f),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                timerLabel.ifBlank { "Sleep" },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (timerLabel.isNotBlank()) Mint else Color.White.copy(alpha = .88f)
+                            )
+                        }
+                    }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
@@ -2609,6 +2759,16 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                    if (state.connection.paired) {
+                        val isDuoFav = state.sharedFavorites.any { it.videoId == track.videoId }
+                        IconButton(onClick = { vm.toggleSharedFavorite(track) }) {
+                            Icon(
+                                if (isDuoFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                if (isDuoFav) "Remove from Our Favorites" else "Save to Our Favorites",
+                                tint = if (isDuoFav) Rose else Color.White.copy(alpha = .85f)
+                            )
+                        }
                     }
                     val saved = state.library.any { it.videoId == track.videoId }
                     IconButton(onClick = { vm.requestSave(track) }) {
@@ -2744,6 +2904,74 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                         Text("Queue", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = Color.White.copy(alpha = .9f))
                     }
                 }
+            }
+        }
+        FloatingReactionBurst(state.liveReaction)
+    }
+}
+
+@Composable private fun FloatingReactionBurst(reaction: LiveReaction?) {
+    val key = reaction?.reactionId?.takeIf { it.isNotBlank() } ?: return
+    val emoji = reaction.emoji.takeIf { it.isNotBlank() } ?: return
+    var active by remember(key) { mutableStateOf(false) }
+    val progress = remember(key) { androidx.compose.animation.core.Animatable(0f) }
+    LaunchedEffect(key) {
+        if (reaction.sentAt > 0L && System.currentTimeMillis() - reaction.sentAt > 30_000L) return@LaunchedEffect
+        active = true
+        progress.snapTo(0f)
+        progress.animateTo(1f, tween(1650))
+        active = false
+    }
+    if (!active) return
+    val p = progress.value
+    Box(Modifier.fillMaxSize().padding(bottom = 140.dp), contentAlignment = Alignment.BottomCenter) {
+        listOf(-58f, 0f, 64f).forEachIndexed { idx, xOff ->
+            val yRise = (p * (260f + idx * 45f)).dp
+            val alpha = (1f - p).coerceIn(0f, 1f)
+            Text(
+                emoji,
+                fontSize = (28 + (idx % 2) * 8).sp,
+                modifier = Modifier
+                    .offset(x = xOff.dp, y = -yRise)
+                    .graphicsLayer { this.alpha = alpha }
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun SleepTimerSheet(state: UiState, vm: TogetherViewModel, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Panel, tonalElevation = 0.dp) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 24.dp, vertical = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Sleep timer", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text(
+                if (state.sleepTimerLabel.isNotBlank()) "Music fades out smoothly in ${state.sleepTimerLabel}."
+                else "Fade out audio gently and pause automatically.",
+                color = Muted,
+                fontSize = 13.sp
+            )
+            val options = listOf(15 to "15 minutes", 30 to "30 minutes", 45 to "45 minutes", 60 to "1 hour")
+            options.chunked(2).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    row.forEach { (mins, label) ->
+                        OutlinedButton(
+                            onClick = { vm.setSleepTimer(mins); onDismiss() },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        ) { Text(label, color = Lavender) }
+                    }
+                }
+            }
+            OutlinedButton(
+                onClick = { vm.setSleepTimer(0, afterCurrentSong = true); onDismiss() },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("End of current song", color = Mint) }
+            if (state.sleepTimerLabel.isNotBlank()) {
+                TextButton(
+                    onClick = { vm.cancelSleepTimer(); onDismiss() },
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) { Text("Turn off sleep timer", color = Rose) }
             }
         }
     }
@@ -3196,11 +3424,94 @@ private fun Modifier.glass(radius: Int = 20): Modifier = clip(RoundedCornerShape
     Page {
         if (selected == null) {
             ScreenIntro("KEEP THE GOOD ONES", "A little bit of you.", "Every mood deserves a playlist.", Lavender)
+            if (state.connection.paired) {
+                var expandDuoFavs by remember { mutableStateOf(false) }
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Rose.copy(alpha = .12f))
+                        .border(1.dp, Rose.copy(alpha = .28f), RoundedCornerShape(22.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Favorite, null, tint = Rose, modifier = Modifier.size(22.dp))
+                        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                            Text("Our Favorites ♡", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "${state.sharedFavorites.size} synced duo ${if (state.sharedFavorites.size == 1) "song" else "songs"}",
+                                color = Muted,
+                                fontSize = 12.sp
+                            )
+                        }
+                        if (state.sharedFavorites.isNotEmpty()) {
+                            Text(
+                                "Play all",
+                                color = Background,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Rose)
+                                    .clickable { vm.playSharedFavorites(); listen() }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                    if (state.sharedFavorites.isEmpty()) {
+                        Text("Tap the ♡ heart on any song while playing to add it for both of you.", color = Muted, fontSize = 12.sp)
+                    } else {
+                        val preview = if (expandDuoFavs) state.sharedFavorites else state.sharedFavorites.take(3)
+                        preview.forEach { fav ->
+                            val track = MusicTrack(fav.videoId, fav.title, fav.channel, fav.thumbnailUrl, durationText = fav.durationText)
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Panel.copy(alpha = .75f))
+                                    .clickable { vm.playSharedFavorites(track); listen() }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TrackArtwork(track, Modifier.size(38.dp), cornerRadius = 8.dp)
+                                Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                                    Text(fav.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        "${fav.channel}${if (fav.addedByName.isNotBlank()) " · ♡ ${fav.addedByName}" else ""}",
+                                        color = Muted,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(onClick = { vm.toggleSharedFavorite(track) }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Default.Close, "Remove favorite", tint = Muted, modifier = Modifier.size(15.dp))
+                                }
+                            }
+                        }
+                        if (state.sharedFavorites.size > 3) {
+                            Text(
+                                if (expandDuoFavs) "Show fewer" else "See all ${state.sharedFavorites.size} favorites",
+                                color = Rose,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.clickable { expandDuoFavs = !expandDuoFavs }.padding(top = 2.dp)
+                            )
+                        }
+                    }
+                }
+            }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("Your collection", Modifier.weight(1f), fontSize = 23.sp, fontWeight = FontWeight.SemiBold)
                 TextButton(onClick = { create = true }) { Icon(Icons.Default.Add, null, Modifier.size(18.dp)); Text(" New") }
             }
-            Text("Saved on this phone · sharing setup pending", color = Muted, fontSize = 12.sp)
+            Text(
+                if (state.connection.paired) "Our Favorites syncs live · Custom playlists stay on this phone"
+                else "Saved on this phone",
+                color = Muted,
+                fontSize = 12.sp
+            )
             state.libraryError?.let { ErrorMessage(it) }
             if (state.playlists.isEmpty()) {
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(Lavender).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {

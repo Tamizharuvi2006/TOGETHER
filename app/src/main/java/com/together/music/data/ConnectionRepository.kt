@@ -10,6 +10,8 @@ import com.google.firebase.database.ServerValue
 import com.google.firebase.database.Transaction
 import com.google.firebase.database.ValueEventListener
 import com.together.music.BuildConfig
+import com.together.music.DuoInviteJobService
+import com.together.music.TogetherWidgetProvider
 import com.together.music.playback.AudioChannelMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -94,6 +96,32 @@ data class ChatMessage(
     val sentAt: Long = 0L
 )
 
+data class LiveReaction(
+    val reactionId: String = "",
+    val senderUid: String = "",
+    val senderName: String = "",
+    val emoji: String = "",
+    val trackVideoId: String = "",
+    val sentAt: Long = 0L
+)
+
+data class SharedFavorite(
+    val videoId: String,
+    val title: String,
+    val channel: String,
+    val thumbnailUrl: String = "",
+    val durationText: String = "",
+    val addedBy: String = "",
+    val addedByName: String = "",
+    val addedAt: Long = 0L
+)
+
+data class PairListeningStats(
+    val minutesTogether: Long = 0L,
+    val songsTogether: Long = 0L,
+    val updatedAt: Long = 0L
+)
+
 data class ConnectionState(
     val configured: Boolean = false,
     val authChecked: Boolean = false,
@@ -152,6 +180,9 @@ interface ConnectionRepository {
     val pairSession: StateFlow<PairSessionState>
     val partnerActivity: StateFlow<PartnerActivity>
     val chatMessages: StateFlow<List<ChatMessage>>
+    val liveReaction: StateFlow<LiveReaction?>
+    val sharedFavorites: StateFlow<List<SharedFavorite>>
+    val pairStats: StateFlow<PairListeningStats>
 
     suspend fun register(username: String, email: String, password: String, confirmPassword: String, avatarKey: String)
     suspend fun login(email: String, password: String)
@@ -186,6 +217,9 @@ interface ConnectionRepository {
     suspend fun publishChannelSplit(myChannel: AudioChannelMode, partnerChannel: AudioChannelMode? = null)
     suspend fun updateActivity(status: String, query: String = "", title: String = "", videoId: String = "")
     suspend fun sendChatMessage(text: String, track: MusicTrack? = null)
+    suspend fun sendReaction(emoji: String, trackVideoId: String = "")
+    suspend fun toggleSharedFavorite(track: MusicTrack): Boolean
+    suspend fun incrementPairStats(addMinutes: Long, addSongs: Long)
 }
 
 fun friendlyConnectionError(err: Throwable?, fallback: String): String {
@@ -223,6 +257,9 @@ class UnconfiguredConnectionRepository : ConnectionRepository {
     override val pairSession = MutableStateFlow(PairSessionState()).asStateFlow()
     override val partnerActivity = MutableStateFlow(PartnerActivity()).asStateFlow()
     override val chatMessages = MutableStateFlow<List<ChatMessage>>(emptyList()).asStateFlow()
+    override val liveReaction = MutableStateFlow<LiveReaction?>(null).asStateFlow()
+    override val sharedFavorites = MutableStateFlow<List<SharedFavorite>>(emptyList()).asStateFlow()
+    override val pairStats = MutableStateFlow(PairListeningStats()).asStateFlow()
 
     override suspend fun register(username: String, email: String, password: String, confirmPassword: String, avatarKey: String) {
         mutable.update { it.copy(error = "Connection service is temporarily unavailable.") }
@@ -259,6 +296,9 @@ class UnconfiguredConnectionRepository : ConnectionRepository {
     override suspend fun publishChannelSplit(myChannel: AudioChannelMode, partnerChannel: AudioChannelMode?) = Unit
     override suspend fun updateActivity(status: String, query: String, title: String, videoId: String) = Unit
     override suspend fun sendChatMessage(text: String, track: MusicTrack?) = Unit
+    override suspend fun sendReaction(emoji: String, trackVideoId: String) = Unit
+    override suspend fun toggleSharedFavorite(track: MusicTrack): Boolean = false
+    override suspend fun incrementPairStats(addMinutes: Long, addSongs: Long) = Unit
 }
 
 class FirebaseConnectionRepository(private val appContext: Context) : ConnectionRepository {
@@ -303,6 +343,15 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
     private val _chatMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
     override val chatMessages = _chatMessages.asStateFlow()
 
+    private val _liveReaction = MutableStateFlow<LiveReaction?>(null)
+    override val liveReaction = _liveReaction.asStateFlow()
+
+    private val _sharedFavorites = MutableStateFlow<List<SharedFavorite>>(emptyList())
+    override val sharedFavorites = _sharedFavorites.asStateFlow()
+
+    private val _pairStats = MutableStateFlow(PairListeningStats())
+    override val pairStats = _pairStats.asStateFlow()
+
     private var activeUid: String? = null
     private var activePairId: String? = null
     private var activePartnerUid: String? = null
@@ -320,6 +369,9 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
     private var inviteListener: Pair<DatabaseReference, ValueEventListener>? = null
     private var sessionListener: Pair<DatabaseReference, ValueEventListener>? = null
     private var chatListener: Pair<DatabaseReference, ValueEventListener>? = null
+    private var reactionListener: Pair<DatabaseReference, ValueEventListener>? = null
+    private var favoritesListener: Pair<DatabaseReference, ValueEventListener>? = null
+    private var statsListener: Pair<DatabaseReference, ValueEventListener>? = null
 
     init {
         scope.launch {
@@ -484,14 +536,19 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
         _pairSession.value = PairSessionState()
         _partnerActivity.value = PartnerActivity()
         _chatMessages.value = emptyList()
+        _liveReaction.value = null
+        _sharedFavorites.value = emptyList()
+        _pairStats.value = PairListeningStats()
 
         if (pairId == null) {
+            DuoInviteJobService.cancel(appContext)
             _state.update {
                 it.copy(paired = false, pairId = null, connectedUser = null)
             }
             return
         }
 
+        DuoInviteJobService.schedule(appContext)
         _state.update {
             it.copy(
                 paired = true,
@@ -654,6 +711,73 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
         }
         chatQuery.addValueEventListener(chatVal)
         chatListener = chatRef to chatVal
+
+        val reactionRef = db.getReference("pairs").child(pairId).child("reaction")
+        val reactionVal = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                if (!snapshot.exists()) {
+                    _liveReaction.value = null
+                    return
+                }
+                val id = snapshot.child("reactionId").getValue(String::class.java).orEmpty()
+                val emoji = snapshot.child("emoji").getValue(String::class.java).orEmpty()
+                if (id.isBlank() || emoji.isBlank()) return
+                _liveReaction.value = LiveReaction(
+                    reactionId = id,
+                    senderUid = snapshot.child("senderUid").getValue(String::class.java).orEmpty(),
+                    senderName = snapshot.child("senderName").getValue(String::class.java).orEmpty(),
+                    emoji = emoji,
+                    trackVideoId = snapshot.child("trackVideoId").getValue(String::class.java).orEmpty(),
+                    sentAt = snapshot.child("sentAt").getValue(Long::class.java) ?: 0L
+                )
+            }
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        reactionRef.addValueEventListener(reactionVal)
+        reactionListener = reactionRef to reactionVal
+
+        val favRef = db.getReference("pairs").child(pairId).child("favorites")
+        val favVal = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val items = snapshot.children.mapNotNull { child ->
+                    val videoId = child.child("videoId").getValue(String::class.java) ?: child.key ?: return@mapNotNull null
+                    val title = child.child("title").getValue(String::class.java).orEmpty()
+                    if (videoId.length != 11 || title.isBlank()) return@mapNotNull null
+                    SharedFavorite(
+                        videoId = videoId,
+                        title = title,
+                        channel = child.child("channel").getValue(String::class.java).orEmpty(),
+                        thumbnailUrl = child.child("thumbnailUrl").getValue(String::class.java).orEmpty(),
+                        durationText = child.child("durationText").getValue(String::class.java).orEmpty(),
+                        addedBy = child.child("addedBy").getValue(String::class.java).orEmpty(),
+                        addedByName = child.child("addedByName").getValue(String::class.java).orEmpty(),
+                        addedAt = child.child("addedAt").getValue(Long::class.java) ?: 0L
+                    )
+                }.sortedByDescending { it.addedAt }
+                _sharedFavorites.value = items
+            }
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        favRef.addValueEventListener(favVal)
+        favoritesListener = favRef to favVal
+
+        val statsRef = db.getReference("pairs").child(pairId).child("stats")
+        val statsVal = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                if (!snapshot.exists()) {
+                    _pairStats.value = PairListeningStats()
+                    return
+                }
+                _pairStats.value = PairListeningStats(
+                    minutesTogether = snapshot.child("minutesTogether").getValue(Long::class.java) ?: 0L,
+                    songsTogether = snapshot.child("songsTogether").getValue(Long::class.java) ?: 0L,
+                    updatedAt = snapshot.child("updatedAt").getValue(Long::class.java) ?: 0L
+                )
+            }
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        statsRef.addValueEventListener(statsVal)
+        statsListener = statsRef to statsVal
     }
 
     private fun attachPartnerProfile(partnerUid: String) {
@@ -700,6 +824,7 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
                         .apply()
                 }
                 _state.update { it.copy(loading = false, connectedUser = profile, error = null) }
+                TogetherWidgetProvider.refresh(appContext)
             }
             override fun onCancelled(error: DatabaseError) {
                 _state.update { it.copy(loading = false, error = friendlyConnectionError(error.toException(), "Could not load partner profile.")) }
@@ -1263,6 +1388,73 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
         }
     }
 
+    override suspend fun sendReaction(emoji: String, trackVideoId: String) {
+        val cleanEmoji = emoji.trim().take(16)
+        if (cleanEmoji.isEmpty()) return
+        val pairId = activePairId ?: return
+        val uid = activeUid ?: return
+        val db = database ?: return
+        val myName = _state.value.authUser?.displayName ?: "Partner"
+        val payload = buildMap<String, Any> {
+            put("reactionId", UUID.randomUUID().toString())
+            put("senderUid", uid)
+            put("senderName", myName.take(60))
+            put("emoji", cleanEmoji)
+            put("sentAt", ServerValue.TIMESTAMP)
+            if (trackVideoId.isNotBlank()) put("trackVideoId", trackVideoId.take(24))
+        }
+        runCatching {
+            db.getReference("pairs").child(pairId).child("reaction").setValue(payload).await()
+        }
+    }
+
+    override suspend fun toggleSharedFavorite(track: MusicTrack): Boolean {
+        val pairId = activePairId ?: return false
+        val uid = activeUid ?: return false
+        val db = database ?: return false
+        if (track.videoId.length != 11) return false
+        val favRef = db.getReference("pairs").child(pairId).child("favorites").child(track.videoId)
+        val alreadySaved = _sharedFavorites.value.any { it.videoId == track.videoId }
+        return if (alreadySaved) {
+            runCatching { favRef.removeValue().await() }
+            false
+        } else {
+            val myName = _state.value.authUser?.displayName ?: "Partner"
+            val payload = buildMap<String, Any> {
+                put("videoId", track.videoId)
+                put("title", track.title.take(200))
+                put("channel", track.channel.take(120))
+                put("thumbnailUrl", track.thumbnail.take(512))
+                if (track.durationText.isNotBlank()) put("durationText", track.durationText.take(24))
+                put("addedBy", uid)
+                put("addedByName", myName.take(60))
+                put("addedAt", ServerValue.TIMESTAMP)
+            }
+            runCatching { favRef.setValue(payload).await() }
+            true
+        }
+    }
+
+    override suspend fun incrementPairStats(addMinutes: Long, addSongs: Long) {
+        if (addMinutes <= 0L && addSongs <= 0L) return
+        val pairId = activePairId ?: return
+        val db = database ?: return
+        val ref = db.getReference("pairs").child(pairId).child("stats")
+        ref.runTransaction(object : Transaction.Handler {
+            override fun doTransaction(currentData: MutableData): Transaction.Result {
+                val mins = currentData.child("minutesTogether").getValue(Long::class.java) ?: 0L
+                val songs = currentData.child("songsTogether").getValue(Long::class.java) ?: 0L
+                currentData.value = mapOf(
+                    "minutesTogether" to (mins + addMinutes.coerceAtLeast(0L)),
+                    "songsTogether" to (songs + addSongs.coerceAtLeast(0L)),
+                    "updatedAt" to ServerValue.TIMESTAMP
+                )
+                return Transaction.success(currentData)
+            }
+            override fun onComplete(error: DatabaseError?, committed: Boolean, currentData: DataSnapshot?) = Unit
+        })
+    }
+
     private suspend fun ensurePairRecord(
         db: FirebaseDatabase,
         pairId: String,
@@ -1357,6 +1549,9 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
         inviteListener?.let { (ref, l) -> ref.removeEventListener(l) }
         sessionListener?.let { (ref, l) -> ref.removeEventListener(l) }
         chatListener?.let { (ref, l) -> ref.removeEventListener(l) }
+        reactionListener?.let { (ref, l) -> ref.removeEventListener(l) }
+        favoritesListener?.let { (ref, l) -> ref.removeEventListener(l) }
+        statsListener?.let { (ref, l) -> ref.removeEventListener(l) }
         pairMembersListener = null
         partnerListener = null
         partnerActivityListener = null
@@ -1365,6 +1560,9 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
         inviteListener = null
         sessionListener = null
         chatListener = null
+        reactionListener = null
+        favoritesListener = null
+        statsListener = null
     }
 
     private fun detachAllListeners() {

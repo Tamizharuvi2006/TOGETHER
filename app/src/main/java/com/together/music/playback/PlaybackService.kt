@@ -24,6 +24,7 @@ import coil.request.SuccessResult
 import com.together.music.InviteNotifier
 import com.together.music.MainActivity
 import com.together.music.R
+import com.together.music.TogetherWidgetProvider
 import com.together.music.data.MusicTrack
 import com.together.music.data.TogetherConnectionHub
 import kotlinx.coroutines.CoroutineScope
@@ -109,6 +110,7 @@ class PlaybackService : Service() {
                 }
                 updateMediaSession(snap)
                 refreshNotificationIfChanged(snap)
+                TogetherWidgetProvider.refresh(applicationContext, snap)
             }
         }
 

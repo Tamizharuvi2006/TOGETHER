@@ -3,6 +3,7 @@ package com.together.music
 import com.together.music.update.isRemoteVersionNewer
 import com.together.music.update.normalizeVersionParts
 import com.together.music.update.parseLatestReleaseJson
+import com.together.music.update.parseReleaseTagFromRedirectUrl
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -51,5 +52,11 @@ class AppUpdaterTest {
         assertNull(parseLatestReleaseJson(json, "1.0.2"))
         assertNull(parseLatestReleaseJson(json.replace("\"draft\": false", "\"draft\": true"), "1.0.0"))
         assertNull(parseLatestReleaseJson(json.replace("TOGETHER.apk", "notes.txt").replace("other-debug.apk", "readme.md"), "1.0.0"))
+
+        assertEquals(
+            "v1.0.2",
+            parseReleaseTagFromRedirectUrl("https://github.com/Tamizharuvi2006/TOGETHER/releases/tag/v1.0.2")
+        )
+        assertNull(parseReleaseTagFromRedirectUrl("https://github.com/Tamizharuvi2006/TOGETHER/releases"))
     }
 }
