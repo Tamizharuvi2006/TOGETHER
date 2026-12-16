@@ -12,7 +12,7 @@
             <action android:name="android.media.action.DISPLAY_AUDIO_EFFECT_CONTROL_PANEL" />
         </intent>
     </queries>
-    <application android:theme="@style/Theme.Together" android:icon="@drawable/ic_together" android:label="TOGETHER" android:allowBackup="false" android:usesCleartextTraffic="false" android:supportsRtl="true">
+    <application android:name=".TogetherApplication" android:theme="@style/Theme.Together" android:icon="@drawable/ic_together" android:label="TOGETHER" android:allowBackup="false" android:usesCleartextTraffic="false" android:supportsRtl="true">
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

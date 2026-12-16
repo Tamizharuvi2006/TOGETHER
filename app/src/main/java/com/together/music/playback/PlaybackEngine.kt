@@ -16,6 +16,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -114,28 +115,48 @@ object PlaybackEngine {
     private var activeAudioTrack: WeakReference<AudioTrack>? = null
     @Volatile
     private var lastKnownVolume: Float = 1f
+    private var currentVideoTrackCount = 0
+    private var tickerRunning = false
     private val ticker = object : Runnable {
         override fun run() {
-            nativePlayer?.let { p ->
-                if (p.mediaItemCount > 0 && resolving?.isActive != true) {
-                    val posSec = p.currentPosition.coerceAtLeast(0) / 1000f
-                    _snapshot.update {
+            val p = nativePlayer
+            if (p != null && p.mediaItemCount > 0 && resolving?.isActive != true && p.isPlaying) {
+                val posSec = p.currentPosition.coerceAtLeast(0) / 1000f
+                val durSec = p.duration.takeIf { d -> d > 0 }?.div(1000f) ?: _snapshot.value.durationSec
+                _snapshot.update {
+                    if (it.positionSec == posSec && it.durationSec == durSec && it.videoTrackCount == currentVideoTrackCount) {
+                        it
+                    } else {
                         it.copy(
                             positionSec = posSec,
-                            durationSec = p.duration.takeIf { d -> d > 0 }?.div(1000f) ?: it.durationSec,
-                            videoTrackCount = p.currentTracks.groups.count { g -> g.type == C.TRACK_TYPE_VIDEO }
+                            durationSec = durSec,
+                            videoTrackCount = currentVideoTrackCount
                         )
                     }
-                    if (channelProcessor.mode == AudioChannelMode.LEFT || channelProcessor.mode == AudioChannelMode.RIGHT) {
-                        applyStereoBalanceToTrack(masterVol = p.volume)
-                    }
-                    if (nextHandler == null && _snapshot.value.isPlaying && ++tickCounter % 4 == 0) {
-                        saveBackgroundCheckpoint()
-                    }
+                }
+                if (channelProcessor.mode == AudioChannelMode.LEFT || channelProcessor.mode == AudioChannelMode.RIGHT) {
+                    applyStereoBalanceToTrack(masterVol = p.volume)
+                }
+                if (nextHandler == null && ++tickCounter % 4 == 0) {
+                    saveBackgroundCheckpoint()
                 }
                 handler.postDelayed(this, 500)
+            } else {
+                tickerRunning = false
             }
         }
+    }
+
+    private fun startTicker() {
+        if (tickerRunning) return
+        tickerRunning = true
+        handler.removeCallbacks(ticker)
+        handler.post(ticker)
+    }
+
+    private fun stopTicker() {
+        tickerRunning = false
+        handler.removeCallbacks(ticker)
     }
     private fun buildAudioAttributes(enableSpatial: Boolean): AudioAttributes =
         AudioAttributes.Builder()
@@ -190,9 +211,15 @@ object PlaybackEngine {
     }.getOrDefault(false)
 
     fun refreshHeadphoneStatus(context: Context) {
-        val connected = detectHeadphonesConnected(context)
-        val sysMono = detectSystemMonoAudio(context)
-        _snapshot.update { it.copy(headphonesConnected = connected, systemMonoAudio = sysMono) }
+        val ctx = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            val connected = detectHeadphonesConnected(ctx)
+            val sysMono = detectSystemMonoAudio(ctx)
+            _snapshot.update {
+                if (it.headphonesConnected == connected && it.systemMonoAudio == sysMono) it
+                else it.copy(headphonesConnected = connected, systemMonoAudio = sysMono)
+            }
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -209,7 +236,7 @@ object PlaybackEngine {
         val changed = channelProcessor.mode != mode
         channelProcessor.mode = mode
         val isSplitEar = mode == AudioChannelMode.LEFT || mode == AudioChannelMode.RIGHT
-        AudioFxController.setSplitMonoBypass(isSplitEar)
+        AudioFxController.setSplitMonoBypassAsync(isSplitEar)
         if (changed) {
             // Re-applying AudioAttributes disables Spatializer/Dolby HRTF crossfeed on split modes
             // and flushes stale pre-split AudioTrack frames immediately.
@@ -238,15 +265,20 @@ object PlaybackEngine {
         eqBands = EqMath.normalizeBandList(targetBands, 5)
         bassBoostStrength = targetBass.coerceIn(0f, 1f)
         persistFxPrefs()
-        val fx = AudioFxController.updateSettings(eqPreset, eqBands, bassBoostStrength)
         _snapshot.update {
             it.copy(
                 eqPreset = eqPreset,
                 eqBands = eqBands,
-                bassBoostStrength = bassBoostStrength,
-                fxHardwareSupported = fx.supported,
-                eqBandLabels = fx.bandLabels
+                bassBoostStrength = bassBoostStrength
             )
+        }
+        AudioFxController.updateSettingsAsync(eqPreset, eqBands, bassBoostStrength) { fx ->
+            _snapshot.update {
+                it.copy(
+                    fxHardwareSupported = fx.supported,
+                    eqBandLabels = fx.bandLabels
+                )
+            }
         }
     }
 
@@ -256,14 +288,19 @@ object PlaybackEngine {
         eqPreset = EqPreset.CUSTOM
         eqBands = updated
         persistFxPrefs()
-        val fx = AudioFxController.updateSettings(eqPreset, eqBands, bassBoostStrength)
         _snapshot.update {
             it.copy(
                 eqPreset = eqPreset,
-                eqBands = eqBands,
-                fxHardwareSupported = fx.supported,
-                eqBandLabels = fx.bandLabels
+                eqBands = eqBands
             )
+        }
+        AudioFxController.updateSettingsAsync(eqPreset, eqBands, bassBoostStrength) { fx ->
+            _snapshot.update {
+                it.copy(
+                    fxHardwareSupported = fx.supported,
+                    eqBandLabels = fx.bandLabels
+                )
+            }
         }
     }
 
@@ -273,13 +310,16 @@ object PlaybackEngine {
             eqPreset = EqPreset.CUSTOM
         }
         persistFxPrefs()
-        val fx = AudioFxController.updateSettings(eqPreset, eqBands, bassBoostStrength)
         _snapshot.update {
             it.copy(
                 eqPreset = eqPreset,
-                bassBoostStrength = bassBoostStrength,
-                fxHardwareSupported = fx.supported
+                bassBoostStrength = bassBoostStrength
             )
+        }
+        AudioFxController.updateSettingsAsync(eqPreset, eqBands, bassBoostStrength) { fx ->
+            _snapshot.update {
+                it.copy(fxHardwareSupported = fx.supported)
+            }
         }
     }
 
@@ -290,7 +330,12 @@ object PlaybackEngine {
 
     fun refreshAudioCacheSize() {
         val ctx = appContext ?: return
-        _snapshot.update { it.copy(audioCacheBytes = AudioCacheManager.getCacheSizeBytes(ctx)) }
+        scope.launch(Dispatchers.IO) {
+            val size = AudioCacheManager.getCacheSizeBytes(ctx)
+            _snapshot.update {
+                if (it.audioCacheBytes == size) it else it.copy(audioCacheBytes = size)
+            }
+        }
     }
 
     fun clearAudioCache(): Long {
@@ -320,7 +365,7 @@ object PlaybackEngine {
             eqPreset = EqPreset.fromId(prefs.getString("eq_preset", eqPreset.id))
             eqBands = EqMath.decodeBandsCsv(prefs.getString("eq_bands_csv", null))
             bassBoostStrength = prefs.getFloat("bass_boost_strength", eqPreset.defaultBass).coerceIn(0f, 1f)
-            AudioFxController.updateSettings(eqPreset, eqBands, bassBoostStrength)
+            AudioFxController.updateSettingsAsync(eqPreset, eqBands, bassBoostStrength)
             if (bgQueue.isEmpty()) {
                 val restoredQueue = decodeSavedQueue(prefs.getString("last_queue_json", null))
                 if (restoredQueue.isNotEmpty()) {
@@ -334,23 +379,19 @@ object PlaybackEngine {
                 }
             }
         }
-        val hp = detectHeadphonesConnected(context)
-        val sysMono = detectSystemMonoAudio(context)
-        val cacheBytes = AudioCacheManager.getCacheSizeBytes(context)
         _snapshot.update {
             it.copy(
-                headphonesConnected = hp,
                 channelMode = channelProcessor.mode,
                 qualityPreset = qualityPreset,
                 dolbyEnabled = dolbyEnabled,
                 speedMode = speedMode,
                 eqPreset = eqPreset,
                 eqBands = eqBands,
-                bassBoostStrength = bassBoostStrength,
-                audioCacheBytes = cacheBytes,
-                systemMonoAudio = sysMono
+                bassBoostStrength = bassBoostStrength
             )
         }
+        refreshHeadphoneStatus(context)
+        refreshAudioCacheSize()
         if (!deviceCallbackRegistered) {
             deviceCallbackRegistered = true
             runCatching {
@@ -399,20 +440,36 @@ object PlaybackEngine {
                     .build()
                 setHandleAudioBecomingNoisy(true)
                 addListener(object : Player.Listener {
-                    override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                        val fx = AudioFxController.attachToSession(audioSessionId)
+                    override fun onTracksChanged(tracks: Tracks) {
+                        val videoCount = tracks.groups.count { g -> g.type == C.TRACK_TYPE_VIDEO }
+                        currentVideoTrackCount = videoCount
                         _snapshot.update {
-                            it.copy(
-                                audioSessionId = audioSessionId,
-                                fxHardwareSupported = fx.supported,
-                                eqBandLabels = fx.bandLabels
-                            )
+                            if (it.videoTrackCount == videoCount) it else it.copy(videoTrackCount = videoCount)
+                        }
+                    }
+                    override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                        _snapshot.update { it.copy(audioSessionId = audioSessionId) }
+                        AudioFxController.attachToSessionAsync(audioSessionId) { fx ->
+                            _snapshot.update {
+                                it.copy(
+                                    audioSessionId = audioSessionId,
+                                    fxHardwareSupported = fx.supported,
+                                    eqBandLabels = fx.bandLabels
+                                )
+                            }
                         }
                     }
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
-                        _snapshot.update { it.copy(isPlaying = isPlaying) }
-                        if (isPlaying) applyStereoBalanceToTrack()
-                        if (!isPlaying) refreshAudioCacheSize()
+                        val curPos = currentPosition.coerceAtLeast(0L) / 1000f
+                        val dur = duration.takeIf { d -> d > 0 }?.div(1000f) ?: _snapshot.value.durationSec
+                        _snapshot.update { it.copy(isPlaying = isPlaying, positionSec = curPos, durationSec = dur) }
+                        if (isPlaying) {
+                            applyStereoBalanceToTrack()
+                            startTicker()
+                        } else {
+                            stopTicker()
+                            refreshAudioCacheSize()
+                        }
                     }
                     override fun onPlaybackStateChanged(state: Int) {
                         _snapshot.update { it.copy(isBuffering = state == Player.STATE_BUFFERING,
@@ -458,19 +515,27 @@ object PlaybackEngine {
                         _snapshot.update { it.copy(isPlaying = false, isBuffering = false, error = message) }
                     }
                 })
-                val fxInit = AudioFxController.attachToSession(audioSessionId)
+                val sessionId = audioSessionId
                 _snapshot.update {
                     it.copy(
-                        audioSessionId = audioSessionId,
+                        audioSessionId = sessionId,
                         qualityPreset = qualityPreset,
-                        dolbyEnabled = dolbyEnabled,
-                        fxHardwareSupported = fxInit.supported,
-                        eqBandLabels = fxInit.bandLabels
+                        dolbyEnabled = dolbyEnabled
                     )
                 }
+                AudioFxController.attachToSessionAsync(sessionId) { fxInit ->
+                    _snapshot.update {
+                        it.copy(
+                            audioSessionId = sessionId,
+                            fxHardwareSupported = fxInit.supported,
+                            eqBandLabels = fxInit.bandLabels
+                        )
+                    }
+                }
             }
-        handler.removeCallbacks(ticker)
-        handler.post(ticker)
+        if (nativePlayer?.isPlaying == true) {
+            startTicker()
+        }
     }
     fun setHandlers(onNext: () -> Unit, onPrevious: () -> Unit, onTrackEnded: () -> Unit,
         onMetadata: (String, String, String) -> Unit, onLocalStateChanged: (Boolean, Long) -> Unit = { _, _ -> }) {
@@ -591,6 +656,8 @@ object PlaybackEngine {
     }
     private fun prepare(track: MusicTrack, position: Float, autoplay: Boolean, firstTier: Int = 0, resetRecovery: Boolean = true) {
         if (resetRecovery) recoveryCount = 0
+        stopTicker()
+        currentVideoTrackCount = 0
         fadeJob?.cancel()
         resolving?.cancel()
         val token = ++generation
@@ -830,8 +897,8 @@ object PlaybackEngine {
     }
     fun releaseWebView() { // Explicit reset only; ViewModel teardown leaves active service alive.
         detachedRadioJob?.cancel()
-        generation++; resolving?.cancel(); handler.removeCallbacks(ticker)
-        AudioFxController.release()
+        generation++; resolving?.cancel(); stopTicker()
+        AudioFxController.releaseAsync()
         nativePlayer?.release(); nativePlayer = null
         _snapshot.value = PlaybackSnapshot()
     }

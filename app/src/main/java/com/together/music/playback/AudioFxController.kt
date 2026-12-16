@@ -3,6 +3,8 @@ package com.together.music.playback
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.util.Log
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -115,21 +117,73 @@ object EqMath {
 }
 
 object AudioFxController {
+    private val settingsLock = Any()
+    private val hwLock = Any()
+    private val fxExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "TogetherAudioFx").apply { isDaemon = true }
+    }
+    private val applyQueued = AtomicBoolean(false)
+
     private var attachedSessionId: Int = 0
     private var equalizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
 
-    private var currentPreset: EqPreset = EqPreset.FLAT
-    private var currentBands: List<Float> = EqPreset.FLAT.normalizedBands
-    private var currentBass: Float = 0f
-    @Volatile
-    private var splitMonoBypass: Boolean = false
+    @Volatile private var currentPreset: EqPreset = EqPreset.FLAT
+    @Volatile private var currentBands: List<Float> = EqPreset.FLAT.normalizedBands
+    @Volatile private var currentBass: Float = 0f
+    @Volatile private var splitMonoBypass: Boolean = false
 
+    @Volatile
     var hardwareStatus: AudioFxHardwareStatus = AudioFxHardwareStatus()
         private set
 
-    @Synchronized
-    fun attachToSession(sessionId: Int): AudioFxHardwareStatus {
+    fun attachToSessionAsync(sessionId: Int, onComplete: (AudioFxHardwareStatus) -> Unit = {}) {
+        if (sessionId <= 0) return
+        fxExecutor.execute {
+            val status = attachToSession(sessionId)
+            onComplete(status)
+        }
+    }
+
+    fun updateSettingsAsync(
+        preset: EqPreset,
+        bands: List<Float>,
+        bassNormalized: Float,
+        onComplete: (AudioFxHardwareStatus) -> Unit = {}
+    ) {
+        val normalizedBands = EqMath.normalizeBandList(bands, 5)
+        val clampedBass = bassNormalized.coerceIn(0f, 1f)
+        synchronized(settingsLock) {
+            currentPreset = preset
+            currentBands = normalizedBands
+            currentBass = clampedBass
+        }
+        enqueueApply(onComplete)
+    }
+
+    fun setSplitMonoBypassAsync(bypass: Boolean) {
+        synchronized(settingsLock) {
+            if (splitMonoBypass == bypass) return
+            splitMonoBypass = bypass
+        }
+        enqueueApply()
+    }
+
+    fun releaseAsync() {
+        fxExecutor.execute { release() }
+    }
+
+    private fun enqueueApply(onComplete: ((AudioFxHardwareStatus) -> Unit)? = null) {
+        if (applyQueued.compareAndSet(false, true) || onComplete != null) {
+            fxExecutor.execute {
+                applyQueued.set(false)
+                applyCurrentFx()
+                onComplete?.invoke(hardwareStatus)
+            }
+        }
+    }
+
+    fun attachToSession(sessionId: Int): AudioFxHardwareStatus = synchronized(hwLock) {
         if (sessionId <= 0) {
             return hardwareStatus
         }
@@ -172,26 +226,43 @@ object AudioFxController {
         return hardwareStatus
     }
 
-    @Synchronized
     fun updateSettings(preset: EqPreset, bands: List<Float>, bassNormalized: Float): AudioFxHardwareStatus {
-        currentPreset = preset
-        currentBands = EqMath.normalizeBandList(bands, 5)
-        currentBass = bassNormalized.coerceIn(0f, 1f)
-        applyCurrentFx()
-        return hardwareStatus
+        val normalized = EqMath.normalizeBandList(bands, 5)
+        val clamped = bassNormalized.coerceIn(0f, 1f)
+        synchronized(settingsLock) {
+            currentPreset = preset
+            currentBands = normalized
+            currentBass = clamped
+        }
+        synchronized(hwLock) {
+            applyCurrentFx()
+            return hardwareStatus
+        }
     }
 
-    @Synchronized
     fun setSplitMonoBypass(bypass: Boolean) {
-        if (splitMonoBypass == bypass) return
-        splitMonoBypass = bypass
-        applyCurrentFx()
+        synchronized(settingsLock) {
+            if (splitMonoBypass == bypass) return
+            splitMonoBypass = bypass
+        }
+        synchronized(hwLock) {
+            applyCurrentFx()
+        }
     }
 
-    @Synchronized
-    private fun applyCurrentFx() {
-        val anyBandActive = currentBands.any { abs(it) > 0.02f }
-        val eqActive = currentPreset != EqPreset.FLAT || anyBandActive
+    private fun applyCurrentFx() = synchronized(hwLock) {
+        val preset: EqPreset
+        val bands: List<Float>
+        val bassValue: Float
+        val bypass: Boolean
+        synchronized(settingsLock) {
+            preset = currentPreset
+            bands = currentBands
+            bassValue = currentBass
+            bypass = splitMonoBypass
+        }
+        val anyBandActive = bands.any { abs(it) > 0.02f }
+        val eqActive = preset != EqPreset.FLAT || anyBandActive
         equalizer?.let { eq ->
             runCatching {
                 eq.enabled = eqActive
@@ -199,7 +270,7 @@ object AudioFxController {
                 val range = eq.bandLevelRange
                 val minMb = range.getOrNull(0) ?: (-1500).toShort()
                 val maxMb = range.getOrNull(1) ?: 1500.toShort()
-                val curve = if (eqActive) EqMath.resampleBandCurve(currentBands, bandCount) else List(bandCount) { 0f }
+                val curve = if (eqActive) EqMath.resampleBandCurve(bands, bandCount) else List(bandCount) { 0f }
                 for (band in 0 until bandCount) {
                     val levelMb = EqMath.normalizedToMillibels(curve[band], minMb, maxMb)
                     eq.setBandLevel(band.toShort(), levelMb)
@@ -210,8 +281,8 @@ object AudioFxController {
         }
         bassBoost?.let { bass ->
             runCatching {
-                val strength = EqMath.bassNormalizedToStrength(currentBass)
-                val active = !splitMonoBypass && strength > 10
+                val strength = EqMath.bassNormalizedToStrength(bassValue)
+                val active = !bypass && strength > 10
                 bass.enabled = active
                 if (bass.strengthSupported && active) {
                     bass.setStrength(strength)
@@ -224,8 +295,7 @@ object AudioFxController {
         }
     }
 
-    @Synchronized
-    fun release() {
+    fun release() = synchronized(hwLock) {
         releaseEffects()
         attachedSessionId = 0
     }

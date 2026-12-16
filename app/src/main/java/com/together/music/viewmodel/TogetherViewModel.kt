@@ -62,10 +62,17 @@ val HOME_MIXES = listOf(
 data class UiState(
     val nickname: String = "You",
     val playlists: List<Playlist> = emptyList(),
+    val sharedPlaylists: List<SharedPlaylist> = emptyList(),
     val history: List<MusicTrack> = emptyList(),
     val playbackPlaylistId: String? = null,
     val saveTarget: MusicTrack? = null,
+    val bulkSaveTracks: List<MusicTrack> = emptyList(),
     val playlistBusy: Boolean = false,
+    val showImportPlaylistSheet: Boolean = false,
+    val importPrefillText: String = "",
+    val playlistImporting: Boolean = false,
+    val playlistImportProgress: String = "",
+    val playlistImportError: String? = null,
     val libraryError: String? = null,
     val connection: ConnectionState = ConnectionState(),
     val devSoloMode: Boolean = false,
@@ -114,7 +121,14 @@ data class UiState(
     val library: List<MusicTrack> get() = playlists.flatMap { it.tracks }.distinctBy { it.videoId }
     val canAccessMusic: Boolean
         get() = connection.paired
-    val playbackTracks: List<MusicTrack> get() = playlists.firstOrNull { it.id == playbackPlaylistId }?.tracks.orEmpty()
+    val playbackTracks: List<MusicTrack> get() {
+        val id = playbackPlaylistId ?: return emptyList()
+        if (id.startsWith("shared:")) {
+            val spId = id.removePrefix("shared:")
+            return sharedPlaylists.firstOrNull { it.playlistId == spId }?.tracks?.map { it.toMusicTrack() }.orEmpty()
+        }
+        return playlists.firstOrNull { it.id == id }?.tracks.orEmpty()
+    }
     val hasNextTrack: Boolean
         get() = (if (connection.paired) sharedQueue.isNotEmpty() else queue.isNotEmpty()) ||
             nextLibraryTrack(playbackTracks, current?.videoId) != null ||
@@ -221,11 +235,11 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
             syncQueueAvailability()
         }
         viewModelScope.launch {
-            yield()
+            delay(180L)
             PlaybackEngine.init(app)
         }
         viewModelScope.launch {
-            delay(1400L)
+            delay(2200L)
             checkForAppUpdate(manual = false)
         }
 
@@ -310,6 +324,12 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             connections.sharedFavorites.collect { favs ->
                 mutable.update { it.copy(sharedFavorites = favs) }
+            }
+        }
+
+        viewModelScope.launch {
+            connections.sharedPlaylists.collect { lists ->
+                mutable.update { it.copy(sharedPlaylists = lists) }
             }
         }
 
@@ -895,41 +915,67 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
 
     fun query(value: String) {
         searchJob?.cancel()
-        mutable.update {
-            it.copy(
-                query = value,
-                loading = false,
-                results = emptyList(),
-                playlistResults = emptyList(),
-                searched = false,
-                nextPage = null,
-                error = null
-            )
-        }
         when (val input = parseMusicInput(value)) {
             is MusicInput.Video -> {
                 mutable.update {
                     it.copy(
+                        query = value,
                         searchMode = SearchMode.SONGS,
+                        loading = false,
                         results = listOf(MusicTrack(input.videoId, "YouTube video", "YouTube")),
-                        searched = true
+                        playlistResults = emptyList(),
+                        searched = true,
+                        nextPage = null,
+                        error = null
                     )
                 }
                 return
             }
             MusicInput.InvalidLink -> {
-                mutable.update { it.copy(error = "Use a YouTube video link, or search by song or artist.", searched = true) }
+                mutable.update {
+                    it.copy(
+                        query = value,
+                        loading = false,
+                        results = emptyList(),
+                        playlistResults = emptyList(),
+                        searched = true,
+                        nextPage = null,
+                        error = "Use a YouTube video link, or search by song or artist."
+                    )
+                }
                 return
             }
             is MusicInput.Name -> {
                 if (input.query.length < 2) {
+                    mutable.update {
+                        it.copy(
+                            query = value,
+                            loading = false,
+                            results = emptyList(),
+                            playlistResults = emptyList(),
+                            searched = false,
+                            nextPage = null,
+                            error = null
+                        )
+                    }
                     if (value.isBlank()) reportActivity("browsing")
                     return
                 }
-                reportActivity("searching", query = input.query)
+                mutable.update {
+                    it.copy(
+                        query = value,
+                        loading = true,
+                        searched = false,
+                        error = null
+                    )
+                }
+                searchJob = viewModelScope.launch {
+                    delay(380)
+                    reportActivity("searching", query = input.query)
+                    search(false)
+                }
             }
         }
-        searchJob = viewModelScope.launch { delay(500); search(false) }
     }
 
     fun setSearchMode(mode: SearchMode) {
@@ -983,31 +1029,36 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             try {
-                // Fetch regional songs first so categoryFeedCache immediately populates for home playlists too.
-                val tracks = repository.fetchTrendingSouthMusic(region = region, forceRefresh = force)
-                mutable.update {
-                    it.copy(
-                        trendingLoading = false,
-                        trendingTracks = tracks,
-                        trendingError = null
-                    )
-                }
-                val homePls = runCatching { repository.fetchHomePlaylists(moodOnly = false, region = region, forceRefresh = force) }
-                    .getOrDefault(emptyList())
-                    .map { it.toHomeMixSpec() }
-                val moodPls = if (!force && state.value.moodPlaylists.isNotEmpty()) {
-                    state.value.moodPlaylists
-                } else {
-                    runCatching { repository.fetchHomePlaylists(moodOnly = true, region = region, forceRefresh = force) }
+                // Fetch regional songs and mood playlists concurrently where distinct,
+                // while homePlaylists waits briefly for categoryFeedCache population.
+                val needMoodFetch = force || state.value.moodPlaylists.isEmpty()
+                coroutineScope {
+                    val moodDeferred = if (needMoodFetch) {
+                        async {
+                            runCatching { repository.fetchHomePlaylists(moodOnly = true, region = region, forceRefresh = force) }
+                                .getOrDefault(emptyList())
+                                .map { it.toHomeMixSpec() }
+                        }
+                    } else null
+                    val tracks = repository.fetchTrendingSouthMusic(region = region, forceRefresh = force)
+                    mutable.update {
+                        it.copy(
+                            trendingLoading = false,
+                            trendingTracks = tracks,
+                            trendingError = null
+                        )
+                    }
+                    val homePls = runCatching { repository.fetchHomePlaylists(moodOnly = false, region = region, forceRefresh = force) }
                         .getOrDefault(emptyList())
                         .map { it.toHomeMixSpec() }
-                }
-                mutable.update {
-                    it.copy(
-                        playlistsLoading = false,
-                        homePlaylists = homePls.ifEmpty { it.homePlaylists },
-                        moodPlaylists = moodPls.ifEmpty { it.moodPlaylists }
-                    )
+                    val moodPls = moodDeferred?.await() ?: state.value.moodPlaylists
+                    mutable.update {
+                        it.copy(
+                            playlistsLoading = false,
+                            homePlaylists = homePls.ifEmpty { it.homePlaylists },
+                            moodPlaylists = moodPls.ifEmpty { it.moodPlaylists }
+                        )
+                    }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -1206,12 +1257,29 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun requestSave(track: MusicTrack) { mutable.update { it.copy(saveTarget = track, libraryError = null) } }
-    fun dismissSave() { mutable.update { it.copy(saveTarget = null) } }
-    fun saveTo(playlistId: String, track: MusicTrack) = editPlaylists(closeSave = true) { addToPlaylist(it, playlistId, track) }
-    fun createPlaylist(name: String, track: MusicTrack? = null) = editPlaylists(closeSave = track != null) {
-        com.together.music.data.createPlaylist(it, UUID.randomUUID().toString(), name, track)
+    fun requestSave(track: MusicTrack) {
+        mutable.update { it.copy(saveTarget = track, bulkSaveTracks = emptyList(), libraryError = null) }
     }
+    fun requestSaveAll(tracks: List<MusicTrack>) {
+        val unique = tracks.distinctBy { it.videoId }
+        if (unique.isEmpty()) return
+        mutable.update { it.copy(saveTarget = null, bulkSaveTracks = unique, libraryError = null) }
+    }
+    fun dismissSave() { mutable.update { it.copy(saveTarget = null, bulkSaveTracks = emptyList()) } }
+    fun saveTo(playlistId: String, track: MusicTrack) = editPlaylists(closeSave = true) { addToPlaylist(it, playlistId, track) }
+    fun saveAllToLocalPlaylist(playlistId: String, tracks: List<MusicTrack>) = editPlaylists(closeSave = true) { current ->
+        var updated = current
+        tracks.distinctBy { it.videoId }.forEach { t -> updated = addToPlaylist(updated, playlistId, t) }
+        updated
+    }
+    fun createPlaylist(name: String, track: MusicTrack? = null, initialTracks: List<MusicTrack> = emptyList()) =
+        editPlaylists(closeSave = track != null || initialTracks.isNotEmpty()) { current ->
+            val newId = UUID.randomUUID().toString()
+            val seed = (listOfNotNull(track) + initialTracks).distinctBy { it.videoId }
+            var updated = com.together.music.data.createPlaylist(current, newId, name, seed.firstOrNull())
+            seed.drop(1).forEach { extra -> updated = addToPlaylist(updated, newId, extra) }
+            updated
+        }
     fun removeSaved(playlistId: String, videoId: String) = editPlaylists {
         it.map { p -> if (p.id == playlistId) p.copy(tracks = p.tracks.filterNot { track -> track.videoId == videoId }) else p }
     }
@@ -1220,6 +1288,178 @@ class TogetherViewModel(app: Application) : AndroidViewModel(app) {
         it.map { p -> if (p.id == playlistId) p.copy(name = name.trim()) else p }
     }
     fun deletePlaylist(playlistId: String) = editPlaylists { it.filterNot { p -> p.id == playlistId } }
+
+    fun saveToSharedPlaylist(playlistId: String, tracks: List<MusicTrack>) {
+        if (!state.value.connection.paired || tracks.isEmpty()) return
+        mutable.update { it.copy(playlistBusy = true, libraryError = null) }
+        viewModelScope.launch {
+            val added = connections.addTracksToSharedPlaylist(playlistId, tracks)
+            mutable.update { it.copy(playlistBusy = false, saveTarget = null, bulkSaveTracks = emptyList()) }
+            showNotice(if (added > 0) "Added $added ${if (added == 1) "song" else "songs"} to Shared Playlist" else "All songs already in playlist")
+        }
+    }
+
+    fun createSharedPlaylist(
+        name: String,
+        initialTracks: List<MusicTrack> = emptyList(),
+        onCreated: (String) -> Unit = {}
+    ) {
+        val clean = name.trim().take(48)
+        if (clean.isEmpty() || !state.value.connection.paired) return
+        mutable.update { it.copy(playlistBusy = true, libraryError = null) }
+        viewModelScope.launch {
+            val id = connections.createSharedPlaylist(clean, initialTracks)
+            mutable.update { it.copy(playlistBusy = false, saveTarget = null, bulkSaveTracks = emptyList()) }
+            if (id != null) {
+                val msg = if (initialTracks.isNotEmpty()) {
+                    "Shared playlist \"$clean\" created with ${initialTracks.size} songs"
+                } else {
+                    "Shared playlist \"$clean\" created"
+                }
+                showNotice(msg)
+                onCreated(id)
+            }
+        }
+    }
+
+    fun copyLocalPlaylistToShared(localPlaylist: Playlist, onCopied: (String) -> Unit = {}) {
+        createSharedPlaylist(localPlaylist.name, localPlaylist.tracks, onCopied)
+    }
+
+    fun removeFromSharedPlaylist(playlistId: String, videoId: String) {
+        viewModelScope.launch { connections.removeTrackFromSharedPlaylist(playlistId, videoId) }
+    }
+
+    fun renameSharedPlaylist(playlistId: String, name: String) {
+        viewModelScope.launch {
+            connections.renameSharedPlaylist(playlistId, name)
+            showNotice("Renamed shared playlist")
+        }
+    }
+
+    fun deleteSharedPlaylist(playlistId: String) {
+        viewModelScope.launch {
+            connections.deleteSharedPlaylist(playlistId)
+            showNotice("Deleted shared playlist")
+        }
+    }
+
+    fun playSharedPlaylist(playlistId: String, startTrack: MusicTrack? = null, shuffled: Boolean = false) {
+        val baseTracks = state.value.sharedPlaylists.firstOrNull { it.playlistId == playlistId }
+            ?.tracks?.map { it.toMusicTrack() }.orEmpty()
+        if (baseTracks.isEmpty()) return
+        val ordered = if (shuffled) baseTracks.shuffled() else baseTracks
+        val start = if (shuffled || startTrack == null) 0 else ordered.indexOfFirst { it.videoId == startTrack.videoId }.coerceAtLeast(0)
+        val head = ordered[start]
+        val rest = ordered.drop(start + 1)
+        val taggedId = "shared:$playlistId"
+        if (state.value.connection.paired) {
+            play(head, playlistId = taggedId, autoSuggestUpNext = false)
+            if (rest.isNotEmpty()) {
+                viewModelScope.launch { connections.addQueueItems(rest.take(25)) }
+            }
+        } else {
+            mutable.update { it.copy(queue = rest) }
+            play(head, playlistId = taggedId, autoSuggestUpNext = false)
+        }
+    }
+
+    fun queueSharedPlaylist(playlistId: String) {
+        val tracks = state.value.sharedPlaylists.firstOrNull { it.playlistId == playlistId }
+            ?.tracks?.map { it.toMusicTrack() }.orEmpty()
+        if (tracks.isNotEmpty()) queueAllTracks(tracks)
+    }
+
+    fun openImportPlaylistSheet(prefill: String = "") {
+        mutable.update {
+            it.copy(
+                showImportPlaylistSheet = true,
+                importPrefillText = prefill,
+                playlistImportError = null,
+                playlistImportProgress = ""
+            )
+        }
+    }
+
+    fun dismissImportPlaylistSheet() {
+        if (state.value.playlistImporting) return
+        mutable.update {
+            it.copy(
+                showImportPlaylistSheet = false,
+                importPrefillText = "",
+                playlistImportError = null,
+                playlistImportProgress = ""
+            )
+        }
+    }
+
+    fun importPlaylist(
+        rawInput: String,
+        customName: String = "",
+        sharedWithPartner: Boolean = state.value.connection.paired,
+        onImported: (id: String, isShared: Boolean) -> Unit = { _, _ -> }
+    ) {
+        if (state.value.playlistImporting) return
+        mutable.update {
+            it.copy(
+                playlistImporting = true,
+                playlistImportError = null,
+                playlistImportProgress = "Reading playlist..."
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val (detectedTitle, tracks) = repository.importPlaylistFromInput(rawInput) { done, total, currentTitle ->
+                    mutable.update { it.copy(playlistImportProgress = "Matching $done / $total · $currentTitle") }
+                }
+                val finalName = customName.trim().ifBlank { detectedTitle }.ifBlank { "Imported Playlist" }.take(48)
+                val wantShared = sharedWithPartner && state.value.connection.paired
+                if (wantShared) {
+                    val createdId = connections.createSharedPlaylist(finalName, tracks)
+                    if (createdId == null) error("Could not save shared playlist to Firebase.")
+                    mutable.update {
+                        it.copy(
+                            playlistImporting = false,
+                            playlistImportProgress = "",
+                            playlistImportError = null,
+                            showImportPlaylistSheet = false
+                        )
+                    }
+                    showNotice("Added ${tracks.size} songs to Shared \"$finalName\"!")
+                    onImported(createdId, true)
+                } else {
+                    val localId = UUID.randomUUID().toString()
+                    getApplication<Application>().preferences.edit { prefs ->
+                        val key = stringPreferencesKey("playlists")
+                        var list = decodePlaylists(prefs[key], prefs[stringPreferencesKey("library")])
+                        list = com.together.music.data.createPlaylist(list, localId, finalName.take(40), tracks.firstOrNull())
+                        tracks.drop(1).forEach { extra -> list = addToPlaylist(list, localId, extra) }
+                        prefs[key] = encodePlaylists(list)
+                    }
+                    mutable.update {
+                        it.copy(
+                            playlistImporting = false,
+                            playlistImportProgress = "",
+                            playlistImportError = null,
+                            showImportPlaylistSheet = false
+                        )
+                    }
+                    showNotice("Imported ${tracks.size} songs to \"$finalName\"!")
+                    onImported(localId, false)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                mutable.update {
+                    it.copy(
+                        playlistImporting = false,
+                        playlistImportProgress = "",
+                        playlistImportError = e.message ?: "Could not import playlist."
+                    )
+                }
+            }
+        }
+    }
 
     fun play(track: MusicTrack, playlistId: String? = null, autoSuggestUpNext: Boolean = true) {
         mutable.update {

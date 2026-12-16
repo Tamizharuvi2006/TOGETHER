@@ -117,6 +117,43 @@ data class SharedFavorite(
     val addedAt: Long = 0L
 )
 
+data class SharedPlaylistTrack(
+    val videoId: String,
+    val title: String,
+    val channel: String,
+    val thumbnailUrl: String = "",
+    val durationText: String = "",
+    val durationSec: Int = 0,
+    val addedBy: String = "",
+    val addedByName: String = "",
+    val addedAt: Long = 0L
+) {
+    fun toMusicTrack(): MusicTrack = MusicTrack(
+        videoId = videoId,
+        title = title,
+        channel = channel,
+        thumbnail = thumbnailUrl,
+        durationSec = durationSec,
+        durationText = durationText
+    )
+}
+
+data class SharedPlaylist(
+    val playlistId: String,
+    val name: String,
+    val createdBy: String = "",
+    val createdByName: String = "",
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    val tracks: List<SharedPlaylistTrack> = emptyList()
+) {
+    fun toPlaylist(): Playlist = Playlist(
+        id = playlistId,
+        name = name,
+        tracks = tracks.map { it.toMusicTrack() }
+    )
+}
+
 data class PairListeningStats(
     val minutesTogether: Long = 0L,
     val songsTogether: Long = 0L,
@@ -183,6 +220,7 @@ interface ConnectionRepository {
     val chatMessages: StateFlow<List<ChatMessage>>
     val liveReaction: StateFlow<LiveReaction?>
     val sharedFavorites: StateFlow<List<SharedFavorite>>
+    val sharedPlaylists: StateFlow<List<SharedPlaylist>>
     val pairStats: StateFlow<PairListeningStats>
 
     suspend fun register(username: String, email: String, password: String, confirmPassword: String, avatarKey: String)
@@ -224,6 +262,11 @@ interface ConnectionRepository {
     suspend fun sendChatMessage(text: String, track: MusicTrack? = null)
     suspend fun sendReaction(emoji: String, trackVideoId: String = "")
     suspend fun toggleSharedFavorite(track: MusicTrack): Boolean
+    suspend fun createSharedPlaylist(name: String, initialTracks: List<MusicTrack> = emptyList()): String?
+    suspend fun addTracksToSharedPlaylist(playlistId: String, tracks: List<MusicTrack>): Int
+    suspend fun removeTrackFromSharedPlaylist(playlistId: String, videoId: String)
+    suspend fun renameSharedPlaylist(playlistId: String, name: String)
+    suspend fun deleteSharedPlaylist(playlistId: String)
     suspend fun incrementPairStats(addMinutes: Long, addSongs: Long)
 }
 
@@ -264,6 +307,7 @@ class UnconfiguredConnectionRepository : ConnectionRepository {
     override val chatMessages = MutableStateFlow<List<ChatMessage>>(emptyList()).asStateFlow()
     override val liveReaction = MutableStateFlow<LiveReaction?>(null).asStateFlow()
     override val sharedFavorites = MutableStateFlow<List<SharedFavorite>>(emptyList()).asStateFlow()
+    override val sharedPlaylists = MutableStateFlow<List<SharedPlaylist>>(emptyList()).asStateFlow()
     override val pairStats = MutableStateFlow(PairListeningStats()).asStateFlow()
 
     override suspend fun register(username: String, email: String, password: String, confirmPassword: String, avatarKey: String) {
@@ -307,6 +351,11 @@ class UnconfiguredConnectionRepository : ConnectionRepository {
     override suspend fun sendChatMessage(text: String, track: MusicTrack?) = Unit
     override suspend fun sendReaction(emoji: String, trackVideoId: String) = Unit
     override suspend fun toggleSharedFavorite(track: MusicTrack): Boolean = false
+    override suspend fun createSharedPlaylist(name: String, initialTracks: List<MusicTrack>): String? = null
+    override suspend fun addTracksToSharedPlaylist(playlistId: String, tracks: List<MusicTrack>): Int = 0
+    override suspend fun removeTrackFromSharedPlaylist(playlistId: String, videoId: String) = Unit
+    override suspend fun renameSharedPlaylist(playlistId: String, name: String) = Unit
+    override suspend fun deleteSharedPlaylist(playlistId: String) = Unit
     override suspend fun incrementPairStats(addMinutes: Long, addSongs: Long) = Unit
 }
 
@@ -358,6 +407,9 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
     private val _sharedFavorites = MutableStateFlow<List<SharedFavorite>>(emptyList())
     override val sharedFavorites = _sharedFavorites.asStateFlow()
 
+    private val _sharedPlaylists = MutableStateFlow<List<SharedPlaylist>>(emptyList())
+    override val sharedPlaylists = _sharedPlaylists.asStateFlow()
+
     private val _pairStats = MutableStateFlow(PairListeningStats())
     override val pairStats = _pairStats.asStateFlow()
 
@@ -380,6 +432,7 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
     private var chatListener: Pair<DatabaseReference, ValueEventListener>? = null
     private var reactionListener: Pair<DatabaseReference, ValueEventListener>? = null
     private var favoritesListener: Pair<DatabaseReference, ValueEventListener>? = null
+    private var playlistsListener: Pair<DatabaseReference, ValueEventListener>? = null
     private var statsListener: Pair<DatabaseReference, ValueEventListener>? = null
 
     init {
@@ -398,6 +451,8 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
             activePartnerUid = null
             _sharedPlayback.value = null
             _sharedQueue.value = emptyList()
+            _sharedFavorites.value = emptyList()
+            _sharedPlaylists.value = emptyList()
             _state.update {
                 ConnectionState(
                     configured = BuildConfig.FIREBASE_CONFIGURED,
@@ -547,6 +602,7 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
         _chatMessages.value = emptyList()
         _liveReaction.value = null
         _sharedFavorites.value = emptyList()
+        _sharedPlaylists.value = emptyList()
         _pairStats.value = PairListeningStats()
 
         if (pairId == null) {
@@ -769,6 +825,46 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
         }
         favRef.addValueEventListener(favVal)
         favoritesListener = favRef to favVal
+
+        val playlistsRef = db.getReference("pairs").child(pairId).child("playlists")
+        val playlistsVal = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val lists = snapshot.children.mapNotNull { pl ->
+                    val playlistId = pl.child("playlistId").getValue(String::class.java) ?: pl.key ?: return@mapNotNull null
+                    val name = pl.child("name").getValue(String::class.java).orEmpty().trim()
+                    if (name.isBlank()) return@mapNotNull null
+                    val trackItems = pl.child("tracks").children.mapNotNull { tr ->
+                        val videoId = tr.child("videoId").getValue(String::class.java) ?: tr.key ?: return@mapNotNull null
+                        val title = tr.child("title").getValue(String::class.java).orEmpty()
+                        if (videoId.length != 11 || title.isBlank()) return@mapNotNull null
+                        SharedPlaylistTrack(
+                            videoId = videoId,
+                            title = title,
+                            channel = tr.child("channel").getValue(String::class.java).orEmpty(),
+                            thumbnailUrl = tr.child("thumbnailUrl").getValue(String::class.java).orEmpty(),
+                            durationText = tr.child("durationText").getValue(String::class.java).orEmpty(),
+                            durationSec = (tr.child("durationSec").getValue(Long::class.java) ?: 0L).toInt(),
+                            addedBy = tr.child("addedBy").getValue(String::class.java).orEmpty(),
+                            addedByName = tr.child("addedByName").getValue(String::class.java).orEmpty(),
+                            addedAt = tr.child("addedAt").getValue(Long::class.java) ?: 0L
+                        )
+                    }.sortedBy { it.addedAt }
+                    SharedPlaylist(
+                        playlistId = playlistId,
+                        name = name,
+                        createdBy = pl.child("createdBy").getValue(String::class.java).orEmpty(),
+                        createdByName = pl.child("createdByName").getValue(String::class.java).orEmpty(),
+                        createdAt = pl.child("createdAt").getValue(Long::class.java) ?: 0L,
+                        updatedAt = pl.child("updatedAt").getValue(Long::class.java) ?: 0L,
+                        tracks = trackItems
+                    )
+                }.sortedByDescending { it.updatedAt.coerceAtLeast(it.createdAt) }
+                _sharedPlaylists.value = lists
+            }
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        playlistsRef.addValueEventListener(playlistsVal)
+        playlistsListener = playlistsRef to playlistsVal
 
         val statsRef = db.getReference("pairs").child(pairId).child("stats")
         val statsVal = object : ValueEventListener {
@@ -1515,6 +1611,114 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
         }
     }
 
+    override suspend fun createSharedPlaylist(name: String, initialTracks: List<MusicTrack>): String? {
+        val pairId = activePairId ?: return null
+        val uid = activeUid ?: return null
+        val db = database ?: return null
+        val cleanName = name.trim().take(48)
+        if (cleanName.isEmpty()) return null
+        val playlistsRef = db.getReference("pairs").child(pairId).child("playlists")
+        val playlistId = playlistsRef.push().key ?: return null
+        val myName = _state.value.authUser?.displayName ?: "Partner"
+        val baseTime = System.currentTimeMillis()
+        val tracksMap = LinkedHashMap<String, Any>()
+        initialTracks.distinctBy { it.videoId }.filter { it.videoId.length == 11 }.take(250).forEachIndexed { idx, track ->
+            tracksMap[track.videoId] = buildSharedTrackPayload(track, uid, myName, baseTime + idx)
+        }
+        val payload = buildMap<String, Any> {
+            put("playlistId", playlistId)
+            put("name", cleanName)
+            put("createdBy", uid)
+            put("createdByName", myName.take(60))
+            put("createdAt", ServerValue.TIMESTAMP)
+            put("updatedAt", ServerValue.TIMESTAMP)
+            if (tracksMap.isNotEmpty()) put("tracks", tracksMap)
+        }
+        return runCatching {
+            playlistsRef.child(playlistId).setValue(payload).await()
+            playlistId
+        }.onFailure { err ->
+            _state.update { it.copy(error = friendlyConnectionError(err, "Couldn't create shared playlist right now.")) }
+        }.getOrNull()
+    }
+
+    override suspend fun addTracksToSharedPlaylist(playlistId: String, tracks: List<MusicTrack>): Int {
+        val pairId = activePairId ?: return 0
+        val uid = activeUid ?: return 0
+        val db = database ?: return 0
+        val existingIds = _sharedPlaylists.value.firstOrNull { it.playlistId == playlistId }
+            ?.tracks?.mapTo(HashSet()) { it.videoId }.orEmpty()
+        val newTracks = tracks.distinctBy { it.videoId }
+            .filter { it.videoId.length == 11 && it.videoId !in existingIds }
+            .take(250)
+        if (newTracks.isEmpty()) return 0
+        val myName = _state.value.authUser?.displayName ?: "Partner"
+        val baseTime = System.currentTimeMillis()
+        val updates = LinkedHashMap<String, Any>()
+        updates["updatedAt"] = ServerValue.TIMESTAMP
+        newTracks.forEachIndexed { idx, track ->
+            updates["tracks/${track.videoId}"] = buildSharedTrackPayload(track, uid, myName, baseTime + idx)
+        }
+        return runCatching {
+            db.getReference("pairs").child(pairId).child("playlists").child(playlistId)
+                .updateChildren(updates).await()
+            newTracks.size
+        }.onFailure { err ->
+            _state.update { it.copy(error = friendlyConnectionError(err, "Couldn't save songs to shared playlist.")) }
+        }.getOrDefault(0)
+    }
+
+    override suspend fun removeTrackFromSharedPlaylist(playlistId: String, videoId: String) {
+        val pairId = activePairId ?: return
+        val db = database ?: return
+        if (videoId.isBlank()) return
+        val updates = mapOf<String, Any?>(
+            "updatedAt" to ServerValue.TIMESTAMP,
+            "tracks/$videoId" to null
+        )
+        runCatching {
+            db.getReference("pairs").child(pairId).child("playlists").child(playlistId)
+                .updateChildren(updates).await()
+        }
+    }
+
+    override suspend fun renameSharedPlaylist(playlistId: String, name: String) {
+        val pairId = activePairId ?: return
+        val db = database ?: return
+        val cleanName = name.trim().take(48)
+        if (cleanName.isEmpty()) return
+        val updates = mapOf<String, Any>(
+            "name" to cleanName,
+            "updatedAt" to ServerValue.TIMESTAMP
+        )
+        runCatching {
+            db.getReference("pairs").child(pairId).child("playlists").child(playlistId)
+                .updateChildren(updates).await()
+        }
+    }
+
+    override suspend fun deleteSharedPlaylist(playlistId: String) {
+        val pairId = activePairId ?: return
+        val db = database ?: return
+        runCatching {
+            db.getReference("pairs").child(pairId).child("playlists").child(playlistId)
+                .removeValue().await()
+        }
+    }
+
+    private fun buildSharedTrackPayload(track: MusicTrack, uid: String, userName: String, addedAtMs: Long): Map<String, Any> =
+        buildMap {
+            put("videoId", track.videoId)
+            put("title", track.title.ifBlank { "Untitled" }.take(200))
+            put("channel", track.channel.ifBlank { "Music" }.take(120))
+            put("thumbnailUrl", track.thumbnail.take(512))
+            if (track.durationText.isNotBlank()) put("durationText", track.durationText.take(24))
+            if (track.durationSec > 0) put("durationSec", track.durationSec)
+            put("addedBy", uid)
+            put("addedByName", userName.take(60))
+            put("addedAt", addedAtMs)
+        }
+
     override suspend fun incrementPairStats(addMinutes: Long, addSongs: Long) {
         if (addMinutes <= 0L && addSongs <= 0L) return
         val pairId = activePairId ?: return
@@ -1631,6 +1835,7 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
         chatListener?.let { (ref, l) -> ref.removeEventListener(l) }
         reactionListener?.let { (ref, l) -> ref.removeEventListener(l) }
         favoritesListener?.let { (ref, l) -> ref.removeEventListener(l) }
+        playlistsListener?.let { (ref, l) -> ref.removeEventListener(l) }
         statsListener?.let { (ref, l) -> ref.removeEventListener(l) }
         pairMembersListener = null
         partnerListener = null
@@ -1642,6 +1847,7 @@ class FirebaseConnectionRepository(private val appContext: Context) : Connection
         chatListener = null
         reactionListener = null
         favoritesListener = null
+        playlistsListener = null
         statsListener = null
     }
 

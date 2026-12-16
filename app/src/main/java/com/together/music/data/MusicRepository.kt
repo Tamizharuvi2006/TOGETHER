@@ -6,6 +6,7 @@ import com.together.music.BuildConfig
 import com.together.music.playback.upgradeYtmArtworkUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -433,6 +434,157 @@ class MusicRepository(private val context: Context) {
         SearchPage(ranked, nextToken).also {
             synchronized(cache) { cache[cacheKey] = System.currentTimeMillis() to it }
         }
+    }
+
+    suspend fun importPlaylistFromInput(
+        rawInput: String,
+        onProgress: (done: Int, total: Int, currentSong: String) -> Unit = { _, _, _ -> }
+    ): Pair<String, List<MusicTrack>> = withContext(Dispatchers.IO) {
+        val trimmed = rawInput.trim()
+        require(trimmed.isNotEmpty()) { "Paste a JioSaavn or YouTube playlist link, or enter song names (one per line)." }
+
+        val extractedUrl = extractUrlFromSharedText(trimmed)
+        val urlCandidate = extractedUrl ?: trimmed
+
+        extractYouTubePlaylistId(urlCandidate)?.let { listId ->
+            val tracks = fetchYtmPlaylistTracks(listId)
+            require(tracks.isNotEmpty()) { "Could not load tracks from that YouTube playlist." }
+            onProgress(tracks.size, tracks.size, tracks.firstOrNull()?.title.orEmpty())
+            return@withContext "Imported Playlist" to tracks
+        }
+
+        val saavnToken = extractJioSaavnPlaylistToken(urlCandidate)
+        val (playlistTitle, entries) = if (saavnToken != null || isJioSaavnUrl(urlCandidate)) {
+            fetchJioSaavnPlaylistEntries(urlCandidate, saavnToken)
+        } else {
+            val lines = parseSongLines(trimmed)
+            require(lines.isNotEmpty()) { "Paste a valid JioSaavn/YouTube link or song names (one per line)." }
+            "My Playlist" to lines.map { it to "" }
+        }
+
+        require(entries.isNotEmpty()) { "No songs were found to import." }
+        val resolved = resolveEntriesToTracks(entries.take(80), onProgress)
+        require(resolved.isNotEmpty()) { "Could not match songs on YouTube Music right now." }
+        playlistTitle.ifBlank { "My Playlist" } to resolved
+    }
+
+    private fun fetchJioSaavnPlaylistEntries(
+        rawUrl: String,
+        token: String?
+    ): Pair<String, List<Pair<String, String>>> {
+        val normalizedUrl = rawUrl
+            .trim()
+            .replace("://saavn.com", "://www.jiosaavn.com")
+            .replace("://www.saavn.com", "://www.jiosaavn.com")
+        val endpoints = buildList {
+            if (!token.isNullOrBlank()) {
+                add(
+                    "https://www.jiosaavn.com/api.php?__call=webapi.get&token=$token&type=playlist&p=1&n=100&includeMetaTags=0&ctx=web6dot0&api_version=4&_format=json&_marker=0"
+                )
+                add(
+                    "https://www.jiosaavn.com/api.php?__call=webapi.get&token=$token&type=playlist&includeMetaTags=0&ctx=web6dot0&_format=json&_marker=0"
+                )
+            }
+        }
+        var lastError: Throwable? = null
+        for (apiUrl in endpoints) {
+            val parsed = runCatching {
+                val req = Request.Builder()
+                    .url(apiUrl)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Referer", "https://www.jiosaavn.com/")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val text = resp.body.string()
+                    if (!resp.isSuccessful) throw IllegalStateException("JioSaavn returned HTTP ${resp.code}")
+                    parseJioSaavnPlaylistJson(text)
+                }
+            }.onFailure { lastError = it }.getOrNull()
+            if (parsed != null && parsed.second.isNotEmpty()) {
+                return parsed
+            }
+        }
+
+        val htmlParsed = runCatching {
+            val req = Request.Builder()
+                .url(if (normalizedUrl.startsWith("http")) normalizedUrl else "https://$normalizedUrl")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val html = resp.body.string()
+                if (!resp.isSuccessful) throw IllegalStateException("JioSaavn page HTTP ${resp.code}")
+                parseJioSaavnHtmlInitialData(html)
+            }
+        }.onFailure { lastError = it }.getOrNull()
+        if (htmlParsed != null && htmlParsed.second.isNotEmpty()) {
+            return htmlParsed
+        }
+
+        val reason = lastError?.message.orEmpty()
+        if (reason.contains("CertPath", ignoreCase = true) || reason.contains("SSL", ignoreCase = true) || reason.contains("Trust", ignoreCase = true)) {
+            throw IllegalStateException("This Wi-Fi/firewall blocked JioSaavn's certificate. Switch to mobile data or paste song names one per line.")
+        }
+        throw IllegalStateException("Could not read that JioSaavn playlist from this connection. Make sure the playlist is public, or paste the song list instead.")
+    }
+
+    private suspend fun resolveEntriesToTracks(
+        entries: List<Pair<String, String>>,
+        onProgress: (done: Int, total: Int, currentSong: String) -> Unit
+    ): List<MusicTrack> {
+        val total = entries.size
+        val matched = mutableListOf<MusicTrack>()
+        val seenIds = HashSet<String>()
+        var done = 0
+        for (chunk in entries.chunked(4)) {
+            val chunkTracks = coroutineScope {
+                chunk.map { (title, artist) ->
+                    async {
+                        val query = listOf(title.trim(), artist.substringBefore(",").trim())
+                            .filter { it.isNotBlank() }
+                            .joinToString(" ")
+                        if (query.isBlank()) return@async null
+                        val candidates = runCatching { search(query).tracks }.getOrDefault(emptyList())
+                        pickBestImportedMatch(title, artist, candidates)
+                    }
+                }.awaitAll()
+            }
+            chunkTracks.forEach { track ->
+                done++
+                if (track != null && seenIds.add(track.videoId)) {
+                    matched.add(track)
+                    onProgress(done, total, track.title)
+                } else {
+                    val fallbackLabel = chunk.getOrNull((done - 1) % chunk.size)?.first.orEmpty()
+                    onProgress(done, total, fallbackLabel)
+                }
+            }
+        }
+        return matched
+    }
+
+    private fun pickBestImportedMatch(
+        wantedTitle: String,
+        wantedArtist: String,
+        candidates: List<MusicTrack>
+    ): MusicTrack? {
+        if (candidates.isEmpty()) return null
+        val titleTokens = wantedTitle.lowercase().split(Regex("\\s+")).filter { it.length >= 2 }
+        val artistTokens = wantedArtist.lowercase().split(Regex("[,&\\s]+")).filter { it.length >= 2 }
+        return candidates.maxByOrNull { c ->
+            val tLow = c.title.lowercase()
+            val cLow = c.channel.lowercase()
+            var score = 0
+            titleTokens.forEach { if (tLow.contains(it)) score += 10 }
+            artistTokens.forEach { if (cLow.contains(it) || tLow.contains(it)) score += 6 }
+            if (cLow.endsWith(" - topic")) score += 8
+            if (listOf("slowed", "reverb", "8d", "karaoke", "remix").any { tLow.contains(it) } &&
+                !wantedTitle.lowercase().contains("remix")) {
+                score -= 12
+            }
+            score
+        } ?: candidates.first()
     }
 
     private fun executeYtmPost(
@@ -1170,4 +1322,102 @@ internal fun parseYtmWatchNextRadio(json: String): List<MusicTrack> {
         }
     }
     return tracks.distinctBy { it.videoId }
+}
+
+internal fun extractUrlFromSharedText(rawText: String): String? =
+    Regex("""https?://[^\s<>"]+""", RegexOption.IGNORE_CASE).find(rawText.trim())?.value
+
+internal fun extractYouTubePlaylistId(rawInput: String): String? {
+    val trimmed = rawInput.trim()
+    if (Regex("^(VL|PL|OLAK|RDCLAK)[A-Za-z0-9_-]{8,}$").matches(trimmed)) {
+        return normalizePlaylistBrowseId(trimmed)
+    }
+    val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
+    val host = uri.host?.lowercase().orEmpty()
+    if (!host.contains("youtube.com") && !host.contains("youtu.be")) return null
+    val listParam = uri.rawQuery?.split('&')
+        ?.firstOrNull { it.startsWith("list=") }
+        ?.removePrefix("list=")
+        ?.trim()
+        ?.takeIf { it.isNotBlank() }
+        ?: return null
+    return normalizePlaylistBrowseId(listParam)
+}
+
+internal fun isJioSaavnUrl(rawInput: String): Boolean {
+    val lower = rawInput.trim().lowercase()
+    return lower.contains("saavn.com/") || lower.contains("jiosaavn.com/")
+}
+
+internal fun extractJioSaavnPlaylistToken(rawUrl: String): String? {
+    val clean = rawUrl.trim().substringBefore('?').substringBefore('#').trimEnd('/')
+    if (!isJioSaavnUrl(clean)) return null
+    val segments = clean.split('/').filter { it.isNotBlank() }
+    val token = segments.lastOrNull().orEmpty()
+    return token.takeIf { it.length >= 6 && !it.equals("playlist", ignoreCase = true) }
+}
+
+internal fun parseSongLines(rawText: String): List<String> =
+    rawText.lines()
+        .map { line ->
+            line.trim()
+                .replace(Regex("^\\d+[.)\\-]\\s*"), "")
+                .replace(Regex("^[•\\-*]+\\s*"), "")
+                .trim()
+        }
+        .filter { it.length >= 2 && !it.startsWith("http", ignoreCase = true) }
+        .distinct()
+
+internal fun parseJioSaavnPlaylistJson(json: String): Pair<String, List<Pair<String, String>>> {
+    val trimmed = json.trim()
+    val jsonStart = trimmed.indexOf('{')
+    if (jsonStart < 0) return "" to emptyList()
+    val root = JSONObject(trimmed.substring(jsonStart))
+    val title = decodeHtmlEntities(
+        root.optString("title")
+            .ifBlank { root.optString("listname") }
+            .ifBlank { root.optString("name") }
+            .trim()
+    )
+    val items = root.optJSONArray("list")
+        ?: root.optJSONArray("songs")
+        ?: return title to emptyList()
+    val entries = buildList {
+        for (i in 0 until items.length()) {
+            val obj = items.optJSONObject(i) ?: continue
+            val songTitle = decodeHtmlEntities(
+                obj.optString("title").ifBlank { obj.optString("song") }.trim()
+            )
+            if (songTitle.isBlank()) continue
+            val more = obj.optJSONObject("more_info")
+            val primaryFromMap = more?.optJSONObject("artistMap")
+                ?.optJSONArray("primary_artists")
+                ?.let { arr ->
+                    (0 until arr.length()).mapNotNull { idx ->
+                        arr.optJSONObject(idx)?.optString("name")?.takeIf { it.isNotBlank() }
+                    }.joinToString(", ")
+                }.orEmpty()
+            val artist = decodeHtmlEntities(
+                primaryFromMap
+                    .ifBlank { obj.optString("primary_artists") }
+                    .ifBlank { obj.optString("singers") }
+                    .ifBlank { more?.optString("singers").orEmpty() }
+                    .ifBlank { obj.optString("subtitle") }
+                    .trim()
+            )
+            add(songTitle to artist)
+        }
+    }
+    return title to entries
+}
+
+internal fun parseJioSaavnHtmlInitialData(html: String): Pair<String, List<Pair<String, String>>>? {
+    val match = Regex("""window\.__INITIAL_DATA__\s*=\s*(\{.*?\});\s*</script>""", RegexOption.DOT_MATCHES_ALL)
+        .find(html) ?: return null
+    val root = runCatching { JSONObject(match.groupValues[1]) }.getOrNull() ?: return null
+    val playlistObj = root.optJSONObject("playlist")
+        ?: root.optJSONObject("entity")
+        ?: root.optJSONObject("listView")?.optJSONObject("playlist")
+        ?: return null
+    return parseJioSaavnPlaylistJson(playlistObj.toString())
 }

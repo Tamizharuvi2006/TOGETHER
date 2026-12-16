@@ -14,8 +14,8 @@ android {
         applicationId = "com.together.music"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.0.5"
+        versionCode = 7
+        versionName = "1.0.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val key = local.getProperty("YOUTUBE_API_KEY", "").replace("\\", "\\\\").replace("\"", "\\\"")
         buildConfigField("String", "YOUTUBE_API_KEY", "\"$key\"")

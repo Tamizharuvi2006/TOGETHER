@@ -107,6 +107,11 @@ import com.together.music.data.*
 import com.together.music.playback.*
 import com.together.music.update.*
 import com.together.music.viewmodel.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Calendar
 import java.util.Locale
 
@@ -120,6 +125,7 @@ private val LocalPageBottomInset = staticCompositionLocalOf { 0.dp }
 
 class MainActivity : ComponentActivity() {
     private val sharedVideoId = mutableStateOf<String?>(null)
+    private val sharedPlaylistText = mutableStateOf<String?>(null)
     private val pendingInviteAction = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -134,6 +140,8 @@ class MainActivity : ComponentActivity() {
             TogetherApp(
                 sharedId = sharedVideoId.value,
                 onConsumeSharedId = { sharedVideoId.value = null },
+                sharedPlaylist = sharedPlaylistText.value,
+                onConsumeSharedPlaylist = { sharedPlaylistText.value = null },
                 inviteAction = pendingInviteAction.value,
                 onConsumeInviteAction = { pendingInviteAction.value = null }
             )
@@ -150,8 +158,17 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         when (intent.action) {
             Intent.ACTION_SEND -> {
-                parseVideoId(intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty())?.let {
-                    sharedVideoId.value = it
+                val rawText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+                val extractedUrl = extractUrlFromSharedText(rawText) ?: rawText
+                if (extractJioSaavnPlaylistToken(extractedUrl) != null ||
+                    isJioSaavnUrl(extractedUrl) ||
+                    extractYouTubePlaylistId(extractedUrl) != null
+                ) {
+                    sharedPlaylistText.value = extractedUrl
+                } else {
+                    parseVideoId(extractedUrl)?.let {
+                        sharedVideoId.value = it
+                    }
                 }
             }
             InviteNotifier.ACTION_ACCEPT_INVITE,
@@ -169,12 +186,13 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
 @Composable private fun TogetherApp(
     sharedId: String? = null,
     onConsumeSharedId: () -> Unit = {},
+    sharedPlaylist: String? = null,
+    onConsumeSharedPlaylist: () -> Unit = {},
     inviteAction: String? = null,
     onConsumeInviteAction: () -> Unit = {},
     vm: TogetherViewModel = viewModel()
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
-    val playback by vm.playback.collectAsStateWithLifecycle()
     val appUpdate by vm.appUpdate.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
     val activityContext = LocalContext.current
@@ -224,6 +242,15 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
             onConsumeSharedId()
         }
     }
+    LaunchedEffect(sharedPlaylist, state.canAccessMusic) {
+        if (sharedPlaylist != null && state.canAccessMusic) {
+            tab = "Library"
+            settings = false
+            fullPlayer = false
+            vm.openImportPlaylistSheet(prefill = sharedPlaylist)
+            onConsumeSharedPlaylist()
+        }
+    }
     LaunchedEffect(inviteAction, state.canAccessMusic) {
         if (inviteAction != null && state.canAccessMusic) {
             when (inviteAction) {
@@ -246,8 +273,8 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
             fullPlayer = true
         }
     }
-    LaunchedEffect(playback.track?.videoId) {
-        if (playback.track == null) playerPalette = PlayerPalette()
+    LaunchedEffect(state.current?.videoId) {
+        if (state.current == null) playerPalette = PlayerPalette()
     }
 
     val hasNext = state.hasNextTrack
@@ -297,7 +324,7 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                                     onOpenSettings = { settings = true }
                                 )
                             }
-                            tab == "Search" || tab == "Connect" || (tab == "Home" && state.activeMix != null) -> Unit
+                            tab == "Search" || tab == "Connect" || tab == "Library" || (tab == "Home" && state.activeMix != null) -> Unit
                             else -> {
                                 Row(Modifier.statusBarsPadding().fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 10.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Text(tab, fontSize = 32.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
@@ -322,16 +349,14 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 state.current?.let { track ->
-                                    MiniPlayerBar(
+                                    MiniPlayerBarHost(
                                         track = track,
-                                        playback = playback,
+                                        vm = vm,
                                         accent = playerPalette.accent,
                                         hasNext = hasNext,
                                         saved = state.library.any { it.videoId == track.videoId },
                                         onOpen = { fullPlayer = true },
-                                        onSave = { vm.requestSave(track) },
-                                        onToggle = vm::togglePlayPause,
-                                        onNext = vm::next
+                                        onSave = { vm.requestSave(track) }
                                     )
                                 }
                                 CompactBottomNav(tab) {
@@ -347,7 +372,6 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                                 settings -> SettingsPage(state, vm)
                                 tab == "Home" -> HomePage(
                                     state = state,
-                                    playback = playback,
                                     moodOnly = moodOnly,
                                     vm = vm,
                                     openSearch = { tab = "Search" },
@@ -356,7 +380,6 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                                 tab == "Search" -> SearchPage(state, vm, { fullPlayer = true }, { settings = true })
                                 tab == "Connect" -> ConnectPage(
                                     state = state,
-                                    playback = playback,
                                     vm = vm,
                                     onSearchQuery = { q -> vm.query(q); tab = "Search" },
                                     onOpenPlayer = { fullPlayer = true },
@@ -420,10 +443,9 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                         exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(tween(200))
                     ) {
                         state.current?.let { track ->
-                            ListenPage(
+                            ListenPageHost(
                                 track = track,
                                 state = state,
-                                playback = playback,
                                 palette = playerPalette,
                                 onPaletteExtracted = { playerPalette = it },
                                 onCollapse = { fullPlayer = false },
@@ -438,7 +460,15 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                     if (showQueueSheet) {
                         QueueBottomSheet(state, vm, onDismiss = { showQueueSheet = false })
                     }
-                    state.saveTarget?.let { track -> SavePlaylistSheet(state, vm, track) }
+                    val tracksToSave = remember(state.saveTarget, state.bulkSaveTracks) {
+                        state.saveTarget?.let(::listOf) ?: state.bulkSaveTracks
+                    }
+                    if (tracksToSave.isNotEmpty()) {
+                        SavePlaylistSheet(state, vm, tracksToSave)
+                    }
+                    if (state.showImportPlaylistSheet) {
+                        ImportPlaylistSheet(state, vm)
+                    }
                 }
             }
             val availableRelease = appUpdate.availableRelease
@@ -1347,6 +1377,29 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
     }
 }
 
+@Composable private fun MiniPlayerBarHost(
+    track: MusicTrack,
+    vm: TogetherViewModel,
+    accent: Color,
+    hasNext: Boolean,
+    saved: Boolean,
+    onOpen: () -> Unit,
+    onSave: () -> Unit
+) {
+    val playback by vm.playback.collectAsStateWithLifecycle()
+    MiniPlayerBar(
+        track = track,
+        playback = playback,
+        accent = accent,
+        hasNext = hasNext,
+        saved = saved,
+        onOpen = onOpen,
+        onSave = onSave,
+        onToggle = vm::togglePlayPause,
+        onNext = vm::next
+    )
+}
+
 @Composable private fun MiniPlayerBar(
     track: MusicTrack,
     playback: PlaybackSnapshot,
@@ -1359,6 +1412,7 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
     onNext: () -> Unit
 ) {
     val progress = if (playback.durationSec > 0f) (playback.positionSec / playback.durationSec).coerceIn(0f, 1f) else 0f
+    val displayTitle = remember(track.videoId, track.title) { TrackTextCache.cleanShortTitle(track.title) }
     Column(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(20.dp))
@@ -1370,10 +1424,10 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
             Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 7.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TrackArtwork(track, Modifier.size(44.dp), cornerRadius = 11.dp)
+            TrackArtwork(track, Modifier.size(44.dp), cornerRadius = 11.dp, targetSizePx = 144)
             Column(Modifier.weight(1f).padding(start = 12.dp, end = 6.dp)) {
                 Text(
-                    cleanLyricsQuery(android.text.Html.fromHtml(track.title, 0).toString()),
+                    displayTitle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     fontSize = 13.sp,
@@ -1442,12 +1496,14 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
 
 @Composable private fun ConnectPage(
     state: UiState,
-    playback: PlaybackSnapshot,
     vm: TogetherViewModel,
     onSearchQuery: (String) -> Unit,
     onOpenPlayer: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    val headphonesConnected by remember(vm) {
+        vm.playback.map { it.headphonesConnected }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
     val connection = state.connection
     val partner = connection.connectedUser
     val act = state.partnerActivity
@@ -1662,13 +1718,13 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
                 }
 
                 // Quick Earbud Split / Headphone Strip
-                if (playback.headphonesConnected || session.active || state.channelMode != AudioChannelMode.BOTH) {
+                if (headphonesConnected || session.active || state.channelMode != AudioChannelMode.BOTH) {
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.Headphones, null, tint = if (playback.headphonesConnected) Mint else Muted, modifier = Modifier.size(15.dp))
+                        Icon(Icons.Default.Headphones, null, tint = if (headphonesConnected) Mint else Muted, modifier = Modifier.size(15.dp))
                         val splitText = if (session.active && session.partnerChannel != null && state.channelMode != AudioChannelMode.BOTH) {
                             "You: ${state.channelMode.shortLabel} · ${partner.nickname}: ${session.partnerChannel.shortLabel}"
                         } else {
@@ -1874,6 +1930,7 @@ private enum class AuthMode { LOGIN, REGISTER, FORGOT_PASSWORD }
     }
 
     if (showSplitSheet) {
+        val playback by vm.playback.collectAsStateWithLifecycle()
         ChannelSplitSheet(state = state, playback = playback, vm = vm, onDismiss = { showSplitSheet = false })
     }
 
@@ -1963,167 +2020,189 @@ private val TRENDING_HOME_MIX = HomeMixSpec(
     isTrendingChart = true
 )
 
-@Composable private fun HomePage(state: UiState, playback: PlaybackSnapshot, moodOnly: Boolean,
+@Composable private fun HomePage(state: UiState, moodOnly: Boolean,
     vm: TogetherViewModel, openSearch: () -> Unit, listen: () -> Unit) {
     state.activeMix?.let { HomeMixDetailView(it, state, vm, vm::closeMix, listen); return }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 4.dp, bottom = 24.dp + LocalPageBottomInset.current),
-        verticalArrangement = Arrangement.spacedBy(24.dp)) {
+    val topTrending = remember(state.trendingTracks) { state.trendingTracks.take(12) }
+    val recent = remember(state.history) { state.history.asReversed().distinctBy { it.videoId }.take(8) }
+    val quickPicks = remember(state.trendingTracks) {
+        if (state.trendingTracks.size > 12) state.trendingTracks.drop(12).take(6) else emptyList()
+    }
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp + LocalPageBottomInset.current),
+        verticalArrangement = Arrangement.spacedBy(24.dp)
+    ) {
         if (!moodOnly) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                ShelfHeading("Trending hits", "Global & India charts", openSearch)
-                when {
-                    state.trendingLoading && state.trendingTracks.isEmpty() -> MusicShelfLoading()
-                    state.trendingTracks.isNotEmpty() -> LazyRow(
-                        Modifier.fillMaxWidth().height(216.dp),
-                        contentPadding = PaddingValues(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        items(state.trendingTracks.take(12), key = { it.videoId }) { track ->
-                            Column(
-                                Modifier.width(156.dp).clickable {
-                                    vm.playFromCollection(state.trendingTracks, state.trendingTracks.indexOf(track))
-                                    listen()
-                                },
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                TrackArtwork(track, Modifier.size(156.dp), cornerRadius = 12.dp, preferHighRes = true)
-                                Text(cleanLyricsQuery(track.title), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(track.channel, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            item(key = "trending_shelf") {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ShelfHeading("Trending hits", "Global & India charts", openSearch)
+                    when {
+                        state.trendingLoading && state.trendingTracks.isEmpty() -> MusicShelfLoading()
+                        topTrending.isNotEmpty() -> LazyRow(
+                            Modifier.fillMaxWidth().height(216.dp),
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            itemsIndexed(topTrending, key = { _, t -> t.videoId }) { idx, track ->
+                                val cleanTitle = remember(track.videoId, track.title) { TrackTextCache.cleanShortTitle(track.title) }
+                                Column(
+                                    Modifier.width(156.dp).clickable {
+                                        vm.playFromCollection(state.trendingTracks, idx)
+                                        listen()
+                                    },
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    TrackArtwork(track, Modifier.size(156.dp), cornerRadius = 12.dp, preferHighRes = true, targetSizePx = 420)
+                                    Text(cleanTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(track.channel, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                         }
-                    }
-                    state.trendingError != null -> Row(Modifier.padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(state.trendingError, color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { vm.loadHomeFeed(force = true) }) { Text("Retry") }
+                        state.trendingError != null -> Row(Modifier.padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(state.trendingError, color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { vm.loadHomeFeed(force = true) }) { Text("Retry") }
+                        }
                     }
                 }
             }
         }
-        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            ShelfHeading(
-                title = if (moodOnly) "Find your mood" else "Made for your day",
-                subtitle = "Curated YouTube Music playlists"
-            )
-            val dynamicMixes = if (moodOnly) state.moodPlaylists else state.homePlaylists
-            val mixes = if (dynamicMixes.isNotEmpty()) {
-                dynamicMixes
-            } else if (moodOnly) {
-                HOME_MIXES.filter { it.id in listOf("love", "latenight", "focus") }
-            } else {
-                HOME_MIXES
-            }
-            if (state.playlistsLoading && dynamicMixes.isEmpty()) {
-                MusicShelfLoading()
-            } else {
-                LazyRow(
-                    Modifier.fillMaxWidth().height(216.dp),
-                    contentPadding = PaddingValues(horizontal = 20.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    items(mixes, key = { it.id }) { mix ->
-                        val fallbackAccent = listOf(Lavender, Rose, Mint)[mixes.indexOf(mix) % 3]
-                        Column(Modifier.width(156.dp).clickable { vm.openMix(mix) }, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (mix.artworkUrl.isNotBlank()) {
-                                PlaylistArtwork(
-                                    url = mix.artworkUrl,
-                                    modifier = Modifier
-                                        .size(156.dp)
-                                        .border(.8.dp, Color.White.copy(alpha = .08f), RoundedCornerShape(12.dp)),
-                                    cornerRadius = 12.dp,
-                                    fallbackColor = fallbackAccent
-                                )
-                                Text(
-                                    mix.title,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            } else {
-                                Box(Modifier.size(156.dp).clip(RoundedCornerShape(14.dp)).background(fallbackAccent)) {
-                                    Icon(mixThemeStyle(mix.id).icon, null, tint = Background.copy(alpha = .14f), modifier = Modifier.size(116.dp).align(Alignment.TopEnd).offset(x = 16.dp, y = (-12).dp))
-                                    Text(mix.title, color = Background, fontSize = 21.sp, lineHeight = 24.sp, fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.align(Alignment.BottomStart).padding(14.dp))
+        item(key = "mixes_shelf") {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                ShelfHeading(
+                    title = if (moodOnly) "Find your mood" else "Made for your day",
+                    subtitle = "Curated YouTube Music playlists"
+                )
+                val dynamicMixes = if (moodOnly) state.moodPlaylists else state.homePlaylists
+                val mixes = if (dynamicMixes.isNotEmpty()) {
+                    dynamicMixes
+                } else if (moodOnly) {
+                    HOME_MIXES.filter { it.id in listOf("love", "latenight", "focus") }
+                } else {
+                    HOME_MIXES
+                }
+                if (state.playlistsLoading && dynamicMixes.isEmpty()) {
+                    MusicShelfLoading()
+                } else {
+                    LazyRow(
+                        Modifier.fillMaxWidth().height(216.dp),
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        itemsIndexed(mixes, key = { _, m -> m.id }) { idx, mix ->
+                            val fallbackAccent = listOf(Lavender, Rose, Mint)[idx % 3]
+                            Column(Modifier.width(156.dp).clickable { vm.openMix(mix) }, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (mix.artworkUrl.isNotBlank()) {
+                                    PlaylistArtwork(
+                                        url = mix.artworkUrl,
+                                        modifier = Modifier
+                                            .size(156.dp)
+                                            .border(.8.dp, Color.White.copy(alpha = .08f), RoundedCornerShape(12.dp)),
+                                        cornerRadius = 12.dp,
+                                        fallbackColor = fallbackAccent,
+                                        targetSizePx = 420
+                                    )
+                                    Text(
+                                        mix.title,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                } else {
+                                    Box(Modifier.size(156.dp).clip(RoundedCornerShape(14.dp)).background(fallbackAccent)) {
+                                        Icon(mixThemeStyle(mix.id).icon, null, tint = Background.copy(alpha = .14f), modifier = Modifier.size(116.dp).align(Alignment.TopEnd).offset(x = 16.dp, y = (-12).dp))
+                                        Text(mix.title, color = Background, fontSize = 21.sp, lineHeight = 24.sp, fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.align(Alignment.BottomStart).padding(14.dp))
+                                    }
                                 }
+                                Text(mix.subtitle, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            Text(mix.subtitle, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
             }
         }
         if (moodOnly) {
-            Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Moods & vibes", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5F3FA))
-                val quickMoods = listOf(
-                    HOME_MIXES.firstOrNull { it.id == "english" } ?: HOME_MIXES.first(),
-                    HOME_MIXES.firstOrNull { it.id == "hindi" } ?: HOME_MIXES.first(),
-                    HOME_MIXES.firstOrNull { it.id == "tamil" } ?: HOME_MIXES.first(),
-                    HOME_MIXES.firstOrNull { it.id == "telugu" } ?: HOME_MIXES.first(),
-                    HOME_MIXES.firstOrNull { it.id == "love" } ?: HOME_MIXES.first(),
-                    HOME_MIXES.firstOrNull { it.id == "latenight" } ?: HOME_MIXES.first(),
-                    HOME_MIXES.firstOrNull { it.id == "focus" } ?: HOME_MIXES.first(),
-                    HOME_MIXES.firstOrNull { it.id == "malayalam" } ?: HOME_MIXES.first()
-                ).distinctBy { it.id }
-                val moodColors = listOf(Lavender, Rose, Mint, Lavender, Rose, Mint, Lavender, Rose)
-                quickMoods.chunked(2).forEachIndexed { rowIdx, pair ->
-                    Row(Modifier.fillMaxWidth().height(56.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        pair.forEachIndexed { colIdx, spec ->
-                            val accent = moodColors[(rowIdx * 2 + colIdx) % moodColors.size]
-                            Row(
-                                Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(Panel)
-                                    .border(.8.dp, accent.copy(alpha = .24f), RoundedCornerShape(14.dp))
-                                    .clickable { vm.openMix(spec) }
-                                    .padding(horizontal = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
-                                Text(spec.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            item(key = "moods_vibes") {
+                Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Moods & vibes", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5F3FA))
+                    val quickMoods = remember {
+                        listOf(
+                            HOME_MIXES.firstOrNull { it.id == "english" } ?: HOME_MIXES.first(),
+                            HOME_MIXES.firstOrNull { it.id == "hindi" } ?: HOME_MIXES.first(),
+                            HOME_MIXES.firstOrNull { it.id == "tamil" } ?: HOME_MIXES.first(),
+                            HOME_MIXES.firstOrNull { it.id == "telugu" } ?: HOME_MIXES.first(),
+                            HOME_MIXES.firstOrNull { it.id == "love" } ?: HOME_MIXES.first(),
+                            HOME_MIXES.firstOrNull { it.id == "latenight" } ?: HOME_MIXES.first(),
+                            HOME_MIXES.firstOrNull { it.id == "focus" } ?: HOME_MIXES.first(),
+                            HOME_MIXES.firstOrNull { it.id == "malayalam" } ?: HOME_MIXES.first()
+                        ).distinctBy { it.id }
+                    }
+                    val moodColors = listOf(Lavender, Rose, Mint, Lavender, Rose, Mint, Lavender, Rose)
+                    quickMoods.chunked(2).forEachIndexed { rowIdx, pair ->
+                        Row(Modifier.fillMaxWidth().height(56.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            pair.forEachIndexed { colIdx, spec ->
+                                val accent = moodColors[(rowIdx * 2 + colIdx) % moodColors.size]
+                                Row(
+                                    Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Panel)
+                                        .border(.8.dp, accent.copy(alpha = .24f), RoundedCornerShape(14.dp))
+                                        .clickable { vm.openMix(spec) }
+                                        .padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
+                                    Text(spec.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+        if (recent.isNotEmpty()) {
+            item(key = "listen_again") {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    ShelfHeading("Listen again", "Your recent favourites")
+                    LazyRow(
+                        Modifier.fillMaxWidth().height(190.dp),
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        items(recent, key = { it.videoId }) { track ->
+                            val cleanTitle = remember(track.videoId, track.title) { TrackTextCache.cleanShortTitle(track.title) }
+                            Column(Modifier.width(142.dp).clickable { vm.play(track); listen() }, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TrackArtwork(track, Modifier.size(142.dp), cornerRadius = 12.dp, targetSizePx = 380)
+                                Text(cleanTitle, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                        if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
             }
         }
-        val recent = state.history.asReversed().distinctBy { it.videoId }.take(8)
-        if (recent.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                ShelfHeading("Listen again", "Your recent favourites")
-                LazyRow(
-                    Modifier.fillMaxWidth().height(190.dp),
-                    contentPadding = PaddingValues(horizontal = 20.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    items(recent, key = { it.videoId }) { track ->
-                        Column(Modifier.width(142.dp).clickable { vm.play(track); listen() }, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            TrackArtwork(track, Modifier.size(142.dp), cornerRadius = 12.dp)
-                            Text(cleanLyricsQuery(track.title), fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
+        if (!moodOnly && quickPicks.isNotEmpty()) {
+            item(key = "more_to_explore") {
+                Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ShelfHeading("More to explore", "Quick picks for right now", modifier = Modifier.padding(horizontal = 0.dp))
+                    quickPicks.forEachIndexed { idx, track ->
+                        val trackSub = if (track.durationText.isNotBlank()) "${track.channel} · ${track.durationText}" else track.channel
+                        val queued = if (state.connection.paired) state.sharedQueue.any { it.videoId == track.videoId } else state.queue.any { it.videoId == track.videoId }
+                        TrackRow(
+                            track = track,
+                            subtitle = trackSub,
+                            play = { vm.playFromCollection(state.trendingTracks, 12 + idx); listen() },
+                            save = { vm.requestSave(track) },
+                            saved = state.library.any { it.videoId == track.videoId },
+                            queue = { vm.addToQueue(track) },
+                            queued = queued
+                        )
                     }
-                }
-            }
-        }
-        if (!moodOnly && state.trendingTracks.size > 12) {
-            Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                ShelfHeading("More to explore", "Quick picks for right now", modifier = Modifier.padding(horizontal = 0.dp))
-                state.trendingTracks.drop(12).take(6).forEach { track ->
-                    val trackSub = if (track.durationText.isNotBlank()) "${track.channel} · ${track.durationText}" else track.channel
-                    val queued = if (state.connection.paired) state.sharedQueue.any { it.videoId == track.videoId } else state.queue.any { it.videoId == track.videoId }
-                    TrackRow(
-                        track = track,
-                        subtitle = trackSub,
-                        play = { vm.playFromCollection(state.trendingTracks, state.trendingTracks.indexOf(track)); listen() },
-                        save = { vm.requestSave(track) },
-                        saved = state.library.any { it.videoId == track.videoId },
-                        queue = { vm.addToQueue(track) },
-                        queued = queued
-                    )
                 }
             }
         }
@@ -2352,6 +2431,16 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                         ) {
                             Icon(Icons.AutoMirrored.Filled.PlaylistAdd, "Queue mix", tint = Color(0xFFF5F3FA), modifier = Modifier.size(22.dp))
                         }
+                        IconButton(
+                            onClick = { vm.requestSaveAll(tracks) },
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(Panel)
+                                .border(.8.dp, Mint.copy(alpha = .35f), CircleShape)
+                        ) {
+                            Icon(Icons.Default.BookmarkBorder, "Save all to playlist", tint = Mint, modifier = Modifier.size(20.dp))
+                        }
                     }
                 }
             }
@@ -2472,6 +2561,35 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
         Text(title, fontSize = 37.sp, lineHeight = 40.sp, letterSpacing = (-1.4).sp, fontWeight = FontWeight.Bold)
         Text(subtitle, color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun ListenPageHost(
+    track: MusicTrack,
+    state: UiState,
+    palette: PlayerPalette,
+    onPaletteExtracted: (PlayerPalette) -> Unit,
+    onCollapse: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenQueue: () -> Unit,
+    vm: TogetherViewModel,
+    search: () -> Unit,
+    library: () -> Unit
+) {
+    val playback by vm.playback.collectAsStateWithLifecycle()
+    ListenPage(
+        track = track,
+        state = state,
+        playback = playback,
+        palette = palette,
+        onPaletteExtracted = onPaletteExtracted,
+        onCollapse = onCollapse,
+        onOpenSettings = onOpenSettings,
+        onOpenQueue = onOpenQueue,
+        vm = vm,
+        search = search,
+        library = library
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -2604,16 +2722,18 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                 if (showLyrics) {
                     LyricsPanel(track, position, duration, onSeek = vm::seekTo)
                 } else {
-                    val visualizerTransition = rememberInfiniteTransition(label = "coverVisualizer")
-                    val pulsePhase by visualizerTransition.animateFloat(
-                        initialValue = 0f,
-                        targetValue = 1f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(2200, easing = LinearEasing),
-                            repeatMode = AnimRepeatMode.Reverse
-                        ),
-                        label = "pulsePhase"
-                    )
+                    val pulsePhase = if (playback.isPlaying) {
+                        val visualizerTransition = rememberInfiniteTransition(label = "coverVisualizer")
+                        visualizerTransition.animateFloat(
+                            initialValue = 0f,
+                            targetValue = 1f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(2200, easing = LinearEasing),
+                                repeatMode = AnimRepeatMode.Reverse
+                            ),
+                            label = "pulsePhase"
+                        ).value
+                    } else 0f
                     val activeGlowAlpha by animateFloatAsState(
                         targetValue = if (playback.isPlaying) (.22f + pulsePhase * .22f) else .08f,
                         animationSpec = tween(420),
@@ -2664,7 +2784,7 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                                 .clip(RoundedCornerShape(18.dp))
                                 .border(1.dp, Color.White.copy(alpha = if (playback.isPlaying) .20f else .12f), RoundedCornerShape(18.dp))
                         ) {
-                            TrackArtwork(track, Modifier.fillMaxSize(), cornerRadius = 18.dp, preferHighRes = true)
+                            TrackArtwork(track, Modifier.fillMaxSize(), cornerRadius = 18.dp, preferHighRes = true, targetSizePx = 720)
                         }
                     }
                 }
@@ -2761,8 +2881,9 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        val playerTitle = remember(track.videoId, track.title) { TrackTextCache.cleanShortTitle(track.title) }
                         Text(
-                            cleanLyricsQuery(android.text.Html.fromHtml(track.title, 0).toString()),
+                            playerTitle,
                             fontSize = 23.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
@@ -3441,7 +3562,19 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
     val keyboard = LocalSoftwareKeyboardController.current
     val submit = { keyboard?.hide(); vm.submitSearch()?.let { vm.play(it); listen() }; Unit }
     val isNameQuery = remember(state.query) { parseMusicInput(state.query) is MusicInput.Name && state.query.trim().length >= 2 }
-    Page {
+    val searchListState = rememberLazyListState()
+    val savedIds = remember(state.library) { state.library.mapTo(HashSet()) { it.videoId } }
+    val queuedIds = remember(state.connection.paired, state.sharedQueue, state.queue) {
+        if (state.connection.paired) state.sharedQueue.mapTo(HashSet()) { it.videoId }
+        else state.queue.mapTo(HashSet()) { it.videoId }
+    }
+    Column(
+        Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp)
+            .padding(top = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
         Row(
             Modifier.statusBarsPadding().fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -3579,124 +3712,189 @@ private fun mixThemeStyle(id: String): MixThemeStyle = when (id) {
             }
         }
         val activeEmpty = if (state.searchMode == SearchMode.PLAYLISTS) state.playlistResults.isEmpty() else state.results.isEmpty()
-        if (state.loading && activeEmpty) MusicLoading(if (state.searchMode == SearchMode.PLAYLISTS) "Finding playlists" else "Searching for your sound")
-        state.error?.let { SearchNotice("Couldn't find the music", it, Icons.Default.WifiOff, Rose) }
-        if (state.searched && !state.loading && activeEmpty && state.error == null)
-            SearchNotice("A different tune?", "No matches this time. Try another song title, artist, or YouTube link.", Icons.Default.Search, Lavender)
-        if (state.searchMode == SearchMode.PLAYLISTS) {
-            if (state.playlistResults.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Playlists", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                Text("${state.playlistResults.size} results", color = Muted, fontSize = 11.sp)
-            }
-            state.playlistResults.forEach { playlist ->
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { keyboard?.hide(); vm.openMix(playlist) }
-                        .padding(vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    PlaylistArtwork(
-                        url = playlist.artworkUrl,
-                        modifier = Modifier.size(60.dp),
-                        cornerRadius = 14.dp,
-                        fallbackColor = Lavender
-                    )
-                    Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(playlist.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                        Text(playlist.subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Muted, fontSize = 12.sp)
-                    }
-                    Icon(Icons.Default.ChevronRight, null, tint = Muted, modifier = Modifier.size(20.dp))
-                }
-            }
-        } else {
-            if (state.results.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Songs for you", fontSize = 23.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                Text("${state.results.size} results", color = Muted, fontSize = 11.sp)
-            }
-            state.libraryError?.let { ErrorMessage(it) }
-            state.results.forEach { track ->
-                val queued = if (state.connection.paired) {
-                    state.sharedQueue.any { it.videoId == track.videoId }
-                } else {
-                    state.queue.any { it.videoId == track.videoId }
-                }
-                val channelWithDuration = listOfNotNull(
-                    if (track.videoId == state.current?.videoId) "Now playing" else track.channel,
-                    track.durationText.takeIf { it.isNotBlank() }
-                ).joinToString(" · ")
-                TrackRow(
-                    track = track,
-                    subtitle = channelWithDuration,
-                    play = { keyboard?.hide(); vm.play(track); listen() },
-                    save = { keyboard?.hide(); vm.requestSave(track) },
-                    saved = state.library.any { it.videoId == track.videoId },
-                    queue = { keyboard?.hide(); vm.addToQueue(track) },
-                    queued = queued,
-                    showArtwork = true
-                )
-            }
-            if (state.loading && state.results.isNotEmpty()) MusicLoading("Finding more music", rows = 2)
-            if (state.nextPage != null && !state.loading) OutlinedButton(onClick = vm::more, modifier = Modifier.fillMaxWidth(), shape = CircleShape,
-                border = BorderStroke(1.dp, Mint.copy(alpha = .25f)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Mint)) {
-                Text("Explore more songs", modifier = Modifier.padding(6.dp))
-                Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(18.dp))
-            }
+        if (state.loading && !activeEmpty) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(2.dp).clip(CircleShape),
+                color = Lavender,
+                trackColor = Color.Transparent
+            )
         }
-        if (state.query.isBlank()) {
-            Column(
-                Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text("Everything you need", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF7F5FC))
-                Text(
-                    "Search global & Indian songs, artists, or YouTube links",
-                    color = Muted,
-                    fontSize = 13.sp,
-                    textAlign = TextAlign.Center
-                )
-                Row(
-                    Modifier
-                        .padding(top = 2.dp)
-                        .clip(CircleShape)
-                        .background(Panel)
-                        .border(.8.dp, Lavender.copy(alpha = .28f), CircleShape)
-                        .clickable { vm.query("Latest trending hit songs 2026") }
-                        .padding(horizontal = 16.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    Icon(Icons.Default.AutoAwesome, null, tint = Mint, modifier = Modifier.size(16.dp))
-                    Text("Top Global & India Hits", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Lavender)
+        LazyColumn(
+            state = searchListState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp + LocalPageBottomInset.current),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (state.loading && activeEmpty) {
+                item(key = "loading") {
+                    MusicLoading(if (state.searchMode == SearchMode.PLAYLISTS) "Finding playlists" else "Searching for your sound")
                 }
             }
-            if (state.searchHistory.isNotEmpty()) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Recent searches", fontSize = 19.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    TextButton(onClick = vm::clearSearchHistory) { Text("Clear", color = Muted, fontSize = 12.sp) }
+            state.error?.let { err ->
+                item(key = "error") {
+                    SearchNotice("Couldn't find the music", err, Icons.Default.WifiOff, Rose)
                 }
-                state.searchHistory.take(6).forEach { query ->
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { vm.query(query) }.padding(vertical = 7.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.History, null, tint = Muted, modifier = Modifier.size(19.dp))
-                        Text(query, Modifier.weight(1f).padding(horizontal = 14.dp), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Icon(Icons.AutoMirrored.Filled.ArrowForward, null, tint = Muted, modifier = Modifier.size(16.dp))
+            }
+            if (state.searched && !state.loading && activeEmpty && state.error == null) {
+                item(key = "empty") {
+                    SearchNotice("A different tune?", "No matches this time. Try another song title, artist, or YouTube link.", Icons.Default.Search, Lavender)
+                }
+            }
+            if (state.searchMode == SearchMode.PLAYLISTS) {
+                if (state.playlistResults.isNotEmpty()) {
+                    item(key = "playlist_header") {
+                        Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Playlists", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            Text("${state.playlistResults.size} results", color = Muted, fontSize = 11.sp)
+                        }
+                    }
+                    itemsIndexed(state.playlistResults, key = { idx, p -> "pl_${p.browseId}_$idx" }) { _, playlist ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { keyboard?.hide(); vm.openMix(playlist) }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PlaylistArtwork(
+                                url = playlist.artworkUrl,
+                                modifier = Modifier.size(60.dp),
+                                cornerRadius = 14.dp,
+                                fallbackColor = Lavender,
+                                targetSizePx = 180
+                            )
+                            Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(playlist.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Text(playlist.subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Muted, fontSize = 12.sp)
+                            }
+                            Icon(Icons.Default.ChevronRight, null, tint = Muted, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                }
+            } else {
+                if (state.results.isNotEmpty()) {
+                    item(key = "songs_header") {
+                        Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Songs for you", fontSize = 23.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            Text("${state.results.size} results", color = Muted, fontSize = 11.sp)
+                        }
+                    }
+                }
+                state.libraryError?.let { libErr ->
+                    item(key = "lib_error") { ErrorMessage(libErr) }
+                }
+                itemsIndexed(state.results, key = { idx, t -> "res_${t.videoId}_$idx" }) { _, track ->
+                    val channelWithDuration = listOfNotNull(
+                        if (track.videoId == state.current?.videoId) "Now playing" else track.channel,
+                        track.durationText.takeIf { it.isNotBlank() }
+                    ).joinToString(" · ")
+                    TrackRow(
+                        track = track,
+                        subtitle = channelWithDuration,
+                        play = { keyboard?.hide(); vm.play(track); listen() },
+                        save = { keyboard?.hide(); vm.requestSave(track) },
+                        saved = track.videoId in savedIds,
+                        queue = { keyboard?.hide(); vm.addToQueue(track) },
+                        queued = track.videoId in queuedIds,
+                        showArtwork = true
+                    )
+                }
+                if (state.loading && state.results.isNotEmpty()) {
+                    item(key = "more_loading") { MusicLoading("Finding more music", rows = 2) }
+                }
+                if (state.nextPage != null && !state.loading) {
+                    item(key = "more_btn") {
+                        OutlinedButton(
+                            onClick = vm::more,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, Mint.copy(alpha = .25f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Mint)
+                        ) {
+                            Text("Explore more songs", modifier = Modifier.padding(6.dp))
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(18.dp))
+                        }
                     }
                 }
             }
-            val recent = if (state.searchHistory.isEmpty()) state.history.asReversed().distinctBy { it.videoId }.take(5) else emptyList()
-            if (recent.isNotEmpty()) {
-                Text("Recently played", fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                recent.forEach { track ->
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { vm.query(cleanLyricsQuery(track.title)) }.padding(vertical = 7.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.History, null, tint = Muted, modifier = Modifier.size(19.dp))
-                        Text(cleanLyricsQuery(track.title), Modifier.weight(1f).padding(horizontal = 14.dp), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Icon(Icons.AutoMirrored.Filled.ArrowForward, null, tint = Muted, modifier = Modifier.size(16.dp))
+            if (state.query.isBlank()) {
+                item(key = "search_hero") {
+                    Column(
+                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Everything you need", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF7F5FC))
+                        Text(
+                            "Search global & Indian songs, artists, or YouTube links",
+                            color = Muted,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
+                        )
+                        Row(
+                            Modifier
+                                .padding(top = 2.dp)
+                                .clip(CircleShape)
+                                .background(Panel)
+                                .border(.8.dp, Lavender.copy(alpha = .28f), CircleShape)
+                                .clickable { vm.query("Latest trending hit songs 2026") }
+                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, null, tint = Mint, modifier = Modifier.size(16.dp))
+                            Text("Top Global & India Hits", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Lavender)
+                        }
                     }
                 }
+                if (state.searchHistory.isNotEmpty()) {
+                    item(key = "history_header") {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Recent searches", fontSize = 19.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                            TextButton(onClick = vm::clearSearchHistory) { Text("Clear", color = Muted, fontSize = 12.sp) }
+                        }
+                    }
+                    items(state.searchHistory.take(6), key = { "hist_$it" }) { query ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { vm.query(query) }
+                                .padding(vertical = 7.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.History, null, tint = Muted, modifier = Modifier.size(19.dp))
+                            Text(query, Modifier.weight(1f).padding(horizontal = 14.dp), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, null, tint = Muted, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+                val recent = if (state.searchHistory.isEmpty()) state.history.asReversed().distinctBy { it.videoId }.take(5) else emptyList()
+                if (recent.isNotEmpty()) {
+                    item(key = "recent_header") {
+                        Text("Recently played", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    }
+                    itemsIndexed(recent, key = { idx, t -> "recent_${t.videoId}_$idx" }) { _, track ->
+                        val shortTitle = remember(track.videoId, track.title) { TrackTextCache.cleanShortTitle(track.title) }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { vm.query(shortTitle) }
+                                .padding(vertical = 7.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.History, null, tint = Muted, modifier = Modifier.size(19.dp))
+                            Text(shortTitle, Modifier.weight(1f).padding(horizontal = 14.dp), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, null, tint = Muted, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+                item(key = "category_grid") {
+                    CategoryGrid { vm.query(it) }
+                }
             }
-            CategoryGrid { vm.query(it) }
         }
     }
 }
@@ -3705,171 +3903,814 @@ private fun Modifier.glass(radius: Int = 20): Modifier = clip(RoundedCornerShape
     .background(Panel)
     .border(1.dp, Color.White.copy(alpha = .07f), RoundedCornerShape(radius.dp))
 
+private data class PlaylistSelection(val id: String, val isShared: Boolean)
+
+@Composable private fun PlaylistMosaicArtwork(
+    tracks: List<MusicTrack>,
+    modifier: Modifier,
+    cornerRadius: Dp = 18.dp,
+    accent: Color = Lavender,
+    tileTargetPx: Int = 220
+) {
+    val distinctCovers = remember(tracks) { tracks.distinctBy { it.videoId }.take(4) }
+    Box(
+        modifier
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(Panel)
+            .border(.8.dp, Color.White.copy(alpha = .09f), RoundedCornerShape(cornerRadius)),
+        contentAlignment = Alignment.Center
+    ) {
+        when {
+            distinctCovers.size >= 4 -> {
+                Column(Modifier.fillMaxSize()) {
+                    Row(Modifier.weight(1f).fillMaxWidth()) {
+                        TrackArtwork(distinctCovers[0], Modifier.weight(1f).fillMaxHeight(), cornerRadius = 0.dp, targetSizePx = tileTargetPx)
+                        TrackArtwork(distinctCovers[1], Modifier.weight(1f).fillMaxHeight(), cornerRadius = 0.dp, targetSizePx = tileTargetPx)
+                    }
+                    Row(Modifier.weight(1f).fillMaxWidth()) {
+                        TrackArtwork(distinctCovers[2], Modifier.weight(1f).fillMaxHeight(), cornerRadius = 0.dp, targetSizePx = tileTargetPx)
+                        TrackArtwork(distinctCovers[3], Modifier.weight(1f).fillMaxHeight(), cornerRadius = 0.dp, targetSizePx = tileTargetPx)
+                    }
+                }
+            }
+            distinctCovers.isNotEmpty() -> {
+                TrackArtwork(distinctCovers.first(), Modifier.fillMaxSize(), cornerRadius = cornerRadius, targetSizePx = tileTargetPx * 2)
+            }
+            else -> {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Brush.linearGradient(listOf(accent.copy(alpha = .32f), Panel))),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.QueueMusic, null, tint = accent, modifier = Modifier.size(48.dp))
+                }
+            }
+        }
+    }
+}
+
 @Composable private fun LibraryPage(state: UiState, vm: TogetherViewModel, search: () -> Unit, listen: () -> Unit) {
-    var selectedId by remember { mutableStateOf<String?>(null) }
-    var create by remember { mutableStateOf(false) }
+    var selection by remember { mutableStateOf<PlaylistSelection?>(null) }
+    var createSharedDefault by remember { mutableStateOf(state.connection.paired) }
+    var showCreateDialog by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf(false) }
     var playlistMenu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
-    val selected = state.playlists.firstOrNull { it.id == selectedId }
-    BackHandler(enabled = selected != null) { selectedId = null }
-    Page {
-        if (selected == null) {
-            ScreenIntro("KEEP THE GOOD ONES", "A little bit of you.", "Every mood deserves a playlist.", Lavender)
-            if (state.connection.paired) {
-                var expandDuoFavs by remember { mutableStateOf(false) }
+    var expandDuoFavs by remember { mutableStateOf(false) }
+
+    val selectedShared = remember(selection, state.sharedPlaylists) {
+        selection?.takeIf { it.isShared }?.let { sel -> state.sharedPlaylists.firstOrNull { it.playlistId == sel.id } }
+    }
+    val selectedLocal = remember(selection, state.playlists) {
+        selection?.takeIf { !it.isShared }?.let { sel -> state.playlists.firstOrNull { it.id == sel.id } }
+    }
+    val activeDetailValid = selectedShared != null || selectedLocal != null
+    LaunchedEffect(activeDetailValid, selection) {
+        if (selection != null && !activeDetailValid) selection = null
+    }
+    BackHandler(enabled = activeDetailValid) { selection = null }
+
+    if (selectedShared != null || selectedLocal != null) {
+        val isShared = selectedShared != null
+        val playlistName = selectedShared?.name ?: selectedLocal?.name.orEmpty()
+        val playlistId = selectedShared?.playlistId ?: selectedLocal?.id.orEmpty()
+        val tracks = remember(selectedShared, selectedLocal) {
+            selectedShared?.tracks?.map { it.toMusicTrack() } ?: selectedLocal?.tracks.orEmpty()
+        }
+        val creatorLabel = remember(selectedShared, isShared, state.connection.paired) {
+            when {
+                selectedShared != null && selectedShared.createdByName.isNotBlank() ->
+                    "Shared · by ${selectedShared.createdByName}"
+                isShared -> "Shared with partner · live sync"
+                else -> "Saved on this phone"
+            }
+        }
+        val heroTint = if (isShared) Mint else Lavender
+        val savedIds = remember(state.library) { state.library.mapTo(HashSet()) { it.videoId } }
+        val queuedIds = remember(state.connection.paired, state.sharedQueue, state.queue) {
+            if (state.connection.paired) state.sharedQueue.mapTo(HashSet()) { it.videoId }
+            else state.queue.mapTo(HashSet()) { it.videoId }
+        }
+
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 28.dp + LocalPageBottomInset.current)
+        ) {
+            item(key = "detail_hero") {
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(Rose.copy(alpha = .12f))
-                        .border(1.dp, Rose.copy(alpha = .28f), RoundedCornerShape(22.dp))
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                0f to heroTint.copy(alpha = .24f),
+                                0.52f to Lavender.copy(alpha = .10f),
+                                1f to Background
+                            )
+                        )
+                        .statusBarsPadding()
+                        .padding(horizontal = 20.dp)
+                        .padding(top = 8.dp, bottom = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Favorite, null, tint = Rose, modifier = Modifier.size(22.dp))
-                        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                            Text("Our Favorites ♡", fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                            Text(
-                                "${state.sharedFavorites.size} synced duo ${if (state.sharedFavorites.size == 1) "song" else "songs"}",
-                                color = Muted,
-                                fontSize = 12.sp
-                            )
+                        IconButton(
+                            onClick = { selection = null },
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = .32f))
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to playlists", tint = Color(0xFFF7F5FC), modifier = Modifier.size(20.dp))
                         }
-                        if (state.sharedFavorites.isNotEmpty()) {
-                            Text(
-                                "Play all",
-                                color = Background,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            if (isShared) "SHARED · LIVE" else "PERSONAL",
+                            color = if (isShared) Mint else Lavender,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.2.sp,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Panel.copy(alpha = .85f))
+                                .border(.8.dp, heroTint.copy(alpha = .35f), CircleShape)
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Box {
+                            IconButton(
+                                onClick = { playlistMenu = true },
                                 modifier = Modifier
+                                    .size(40.dp)
                                     .clip(CircleShape)
-                                    .background(Rose)
-                                    .clickable { vm.playSharedFavorites(); listen() }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
+                                    .background(Color.Black.copy(alpha = .32f))
+                            ) {
+                                Icon(Icons.Default.MoreHoriz, "Playlist options", tint = Color(0xFFF7F5FC))
+                            }
+                            DropdownMenu(expanded = playlistMenu, onDismissRequest = { playlistMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Find songs to add") },
+                                    leadingIcon = { Icon(Icons.Default.Search, null) },
+                                    onClick = { playlistMenu = false; search() }
+                                )
+                                if (!isShared && state.connection.paired && selectedLocal != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("Share all with partner") },
+                                        leadingIcon = { Icon(Icons.Default.People, null) },
+                                        onClick = {
+                                            playlistMenu = false
+                                            vm.copyLocalPlaylistToShared(selectedLocal) { newId ->
+                                                selection = PlaylistSelection(newId, isShared = true)
+                                            }
+                                        }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("Rename playlist") },
+                                    leadingIcon = { Icon(Icons.Default.Edit, null) },
+                                    onClick = { rename = true; playlistMenu = false }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete playlist", color = MaterialTheme.colorScheme.error) },
+                                    leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                                    onClick = { confirmDelete = true; playlistMenu = false }
+                                )
+                            }
                         }
                     }
-                    if (state.sharedFavorites.isEmpty()) {
-                        Text("Tap the ♡ heart on any song while playing to add it for both of you.", color = Muted, fontSize = 12.sp)
-                    } else {
-                        val preview = if (expandDuoFavs) state.sharedFavorites else state.sharedFavorites.take(3)
-                        preview.forEach { fav ->
-                            val track = MusicTrack(fav.videoId, fav.title, fav.channel, fav.thumbnailUrl, durationText = fav.durationText)
+
+                    PlaylistMosaicArtwork(
+                        tracks = tracks,
+                        modifier = Modifier.size(182.dp),
+                        cornerRadius = 22.dp,
+                        accent = heroTint,
+                        tileTargetPx = 240
+                    )
+
+                    Text(
+                        playlistName,
+                        fontSize = 25.sp,
+                        lineHeight = 30.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFF7F5FC),
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "${tracks.size} ${if (tracks.size == 1) "song" else "songs"} · $creatorLabel",
+                        color = Color.White.copy(alpha = .70f),
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Row(
+                        Modifier.padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (tracks.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    if (isShared) vm.playSharedPlaylist(playlistId, shuffled = true)
+                                    else vm.playFromCollection(tracks.shuffled(), 0)
+                                    listen()
+                                },
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(Panel)
+                                    .border(.8.dp, Color.White.copy(alpha = .12f), CircleShape)
+                            ) {
+                                Icon(Icons.Default.Shuffle, "Shuffle play", tint = Color(0xFFF5F3FA), modifier = Modifier.size(20.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (isShared) vm.playSharedPlaylist(playlistId)
+                                    else vm.play(tracks.first(), playlistId)
+                                    listen()
+                                },
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(CircleShape)
+                                    .background(Lavender)
+                            ) {
+                                Icon(Icons.Default.PlayArrow, "Play all", tint = Background, modifier = Modifier.size(30.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (isShared) vm.queueSharedPlaylist(playlistId)
+                                    else vm.queueAllTracks(tracks)
+                                },
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(Panel)
+                                    .border(.8.dp, Color.White.copy(alpha = .12f), CircleShape)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.PlaylistAdd, "Add all to queue", tint = Color(0xFFF5F3FA), modifier = Modifier.size(22.dp))
+                            }
+                        }
+                        IconButton(
+                            onClick = search,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(Panel)
+                                .border(.8.dp, Lavender.copy(alpha = .32f), CircleShape)
+                        ) {
+                            Icon(Icons.Default.Add, "Find songs to add", tint = Lavender, modifier = Modifier.size(22.dp))
+                        }
+                    }
+                }
+            }
+
+            state.libraryError?.let { libErr ->
+                item(key = "detail_error") {
+                    Box(Modifier.padding(horizontal = 20.dp)) { ErrorMessage(libErr) }
+                }
+            }
+
+            if (tracks.isEmpty()) {
+                item(key = "detail_empty") {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 10.dp)
+                            .glass(22)
+                            .padding(22.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text("No songs added yet", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Search for songs and bookmark them here, or import a playlist link to fill this list for both of you.",
+                            color = Muted,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(onClick = search, shape = CircleShape) {
+                                Icon(Icons.Default.Search, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Search songs")
+                            }
+                            Button(
+                                onClick = { vm.openImportPlaylistSheet() },
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Background)
+                            ) {
+                                Icon(Icons.Default.Link, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Import", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            } else {
+                itemsIndexed(tracks, key = { idx, t -> "pl_${playlistId}_${t.videoId}_$idx" }) { idx, track ->
+                    val addedBy = selectedShared?.tracks?.getOrNull(idx)?.addedByName.orEmpty()
+                    val subtitle = buildList {
+                        add(if (track.videoId == state.current?.videoId) "Now playing" else track.channel)
+                        if (track.durationText.isNotBlank()) add(track.durationText)
+                        if (isShared && addedBy.isNotBlank()) add("by $addedBy")
+                    }.joinToString(" · ")
+                    var rowMenu by remember(playlistId, track.videoId) { mutableStateOf(false) }
+                    Row(
+                        Modifier.padding(start = 16.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.weight(1f)) {
+                            TrackRow(
+                                track = track,
+                                subtitle = subtitle,
+                                play = {
+                                    if (isShared) vm.playSharedPlaylist(playlistId, startTrack = track)
+                                    else vm.play(track, playlistId)
+                                    listen()
+                                },
+                                queue = { vm.addToQueue(track) },
+                                queued = track.videoId in queuedIds,
+                                saved = track.videoId in savedIds,
+                                showArtwork = true
+                            )
+                        }
+                        Box {
+                            IconButton(onClick = { rowMenu = true }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Default.MoreVert, "Options for ${track.title}", tint = Muted, modifier = Modifier.size(18.dp))
+                            }
+                            DropdownMenu(expanded = rowMenu, onDismissRequest = { rowMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Save to another playlist") },
+                                    onClick = { vm.requestSave(track); rowMenu = false }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Remove from this playlist") },
+                                    onClick = {
+                                        if (isShared) vm.removeFromSharedPlaylist(playlistId, track.videoId)
+                                        else vm.removeSaved(playlistId, track.videoId)
+                                        rowMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        val partnerName = state.connection.connectedUser?.nickname ?: "Partner"
+        LazyColumn(
+            Modifier
+                .fillMaxSize()
+                .statusBarsPadding(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 28.dp + LocalPageBottomInset.current),
+            verticalArrangement = Arrangement.spacedBy(18.dp)
+        ) {
+            item(key = "lib_header") {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                if (state.connection.paired) "SHARED WITH ${partnerName.uppercase(Locale.ROOT)}" else "YOUR LIBRARY",
+                                color = Lavender,
+                                fontSize = 10.sp,
+                                letterSpacing = 1.8.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text("Playlists", fontSize = 32.sp, fontWeight = FontWeight.Bold, letterSpacing = (-1).sp)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Row(
                                 Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(Panel.copy(alpha = .75f))
-                                    .clickable { vm.playSharedFavorites(track); listen() }
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .clip(CircleShape)
+                                    .background(Panel)
+                                    .border(.8.dp, Mint.copy(alpha = .38f), CircleShape)
+                                    .clickable { vm.openImportPlaylistSheet() }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                TrackArtwork(track, Modifier.size(38.dp), cornerRadius = 8.dp)
-                                Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
-                                    Text(fav.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Icon(Icons.Default.Link, null, tint = Mint, modifier = Modifier.size(15.dp))
+                                Text("Import", color = Mint, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Row(
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(Lavender)
+                                    .clickable {
+                                        createSharedDefault = state.connection.paired
+                                        showCreateDialog = true
+                                    }
+                                    .padding(horizontal = 13.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Default.Add, null, tint = Background, modifier = Modifier.size(16.dp))
+                                Text("New", color = Background, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    state.libraryError?.let { ErrorMessage(it) }
+                }
+            }
+
+            if (state.connection.paired) {
+                item(key = "duo_favorites") {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(
+                                Brush.linearGradient(
+                                    listOf(Rose.copy(alpha = .18f), Lavender.copy(alpha = .10f), Panel)
+                                )
+                            )
+                            .border(1.dp, Rose.copy(alpha = .32f), RoundedCornerShape(22.dp))
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Rose.copy(alpha = .20f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.Favorite, null, tint = Rose, modifier = Modifier.size(24.dp))
+                            }
+                            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                                Text("Our Favorites ♡", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "${state.sharedFavorites.size} synced duo ${if (state.sharedFavorites.size == 1) "song" else "songs"}",
+                                    color = Muted,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            if (state.sharedFavorites.isNotEmpty()) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    IconButton(
+                                        onClick = {
+                                            val shuffled = state.sharedFavorites.shuffled().map {
+                                                MusicTrack(it.videoId, it.title, it.channel, it.thumbnailUrl, durationText = it.durationText)
+                                            }
+                                            vm.playFromCollection(shuffled, 0)
+                                            listen()
+                                        },
+                                        modifier = Modifier.size(36.dp).clip(CircleShape).background(Panel)
+                                    ) {
+                                        Icon(Icons.Default.Shuffle, "Shuffle favorites", tint = Rose, modifier = Modifier.size(17.dp))
+                                    }
+                                    Row(
+                                        Modifier
+                                            .clip(CircleShape)
+                                            .background(Rose)
+                                            .clickable { vm.playSharedFavorites(); listen() }
+                                            .padding(horizontal = 13.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, null, tint = Background, modifier = Modifier.size(16.dp))
+                                        Text("Play", color = Background, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                        if (state.sharedFavorites.isEmpty()) {
+                            Text("Tap ♡ on any song while playing to save it here for both of you.", color = Muted, fontSize = 12.sp)
+                        } else {
+                            val preview = if (expandDuoFavs) state.sharedFavorites else state.sharedFavorites.take(3)
+                            preview.forEach { fav ->
+                                val track = MusicTrack(fav.videoId, fav.title, fav.channel, fav.thumbnailUrl, durationText = fav.durationText)
+                                val favTitle = remember(fav.videoId, fav.title) { TrackTextCache.cleanDisplayTitle(fav.title) }
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Background.copy(alpha = .50f))
+                                        .clickable { vm.playSharedFavorites(track); listen() }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    TrackArtwork(track, Modifier.size(38.dp), cornerRadius = 8.dp, targetSizePx = 128)
+                                    Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                                        Text(favTitle, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "${fav.channel}${if (fav.addedByName.isNotBlank()) " · ♡ ${fav.addedByName}" else ""}",
+                                            color = Muted,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(onClick = { vm.toggleSharedFavorite(track) }, modifier = Modifier.size(30.dp)) {
+                                        Icon(Icons.Default.Close, "Remove favorite", tint = Muted, modifier = Modifier.size(15.dp))
+                                    }
+                                }
+                            }
+                            if (state.sharedFavorites.size > 3) {
+                                Text(
+                                    if (expandDuoFavs) "Show fewer" else "See all ${state.sharedFavorites.size} favorites",
+                                    color = Rose,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.clickable { expandDuoFavs = !expandDuoFavs }.padding(top = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "shared_playlists_header") {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Shared playlists", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                            Text("Both of you see & add songs live", color = Mint, fontSize = 11.sp)
+                        }
+                        TextButton(onClick = { vm.openImportPlaylistSheet() }) {
+                            Text("+ Import playlist", color = Lavender, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+                if (state.sharedPlaylists.isEmpty()) {
+                    item(key = "shared_empty") {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(Panel)
+                                .border(1.dp, Mint.copy(alpha = .24f), RoundedCornerShape(22.dp))
+                                .padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(Icons.Default.People, null, tint = Mint, modifier = Modifier.size(32.dp))
+                            Text("Build a playlist for both of you", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+                            Text(
+                                "Paste a JioSaavn / YouTube playlist link or create one from scratch — both phones update instantly.",
+                                color = Muted,
+                                fontSize = 12.sp,
+                                textAlign = TextAlign.Center
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(
+                                    onClick = { createSharedDefault = true; showCreateDialog = true },
+                                    shape = CircleShape
+                                ) { Text("Create blank") }
+                                Button(
+                                    onClick = { vm.openImportPlaylistSheet() },
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Background)
+                                ) { Text("Import link / songs", fontWeight = FontWeight.Bold) }
+                            }
+                        }
+                    }
+                } else {
+                    val sharedRows = state.sharedPlaylists.chunked(2)
+                    itemsIndexed(sharedRows, key = { rIdx, row -> "sp_row_${row.firstOrNull()?.playlistId}_$rIdx" }) { rowIdx, row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            row.forEachIndexed { colIdx, sp ->
+                                val accent = listOf(Mint, Lavender, Rose)[(rowIdx * 2 + colIdx) % 3]
+                                val spTracks = remember(sp.tracks) { sp.tracks.map { it.toMusicTrack() } }
+                                Column(
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(22.dp))
+                                        .background(Panel)
+                                        .border(.8.dp, Mint.copy(alpha = .24f), RoundedCornerShape(22.dp))
+                                        .clickable { selection = PlaylistSelection(sp.playlistId, isShared = true) }
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+                                        PlaylistMosaicArtwork(spTracks, Modifier.fillMaxSize(), cornerRadius = 16.dp, accent = accent, tileTargetPx = 190)
+                                        Text(
+                                            "SHARED",
+                                            color = Background,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            letterSpacing = 0.8.sp,
+                                            modifier = Modifier
+                                                .align(Alignment.TopStart)
+                                                .padding(8.dp)
+                                                .clip(CircleShape)
+                                                .background(Mint)
+                                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                                        )
+                                        if (spTracks.isNotEmpty()) {
+                                            Box(
+                                                Modifier
+                                                    .align(Alignment.BottomEnd)
+                                                    .padding(8.dp)
+                                                    .size(34.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Lavender)
+                                                    .clickable { vm.playSharedPlaylist(sp.playlistId); listen() },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(Icons.Default.PlayArrow, "Play ${sp.name}", tint = Background, modifier = Modifier.size(20.dp))
+                                            }
+                                        }
+                                    }
+                                    Text(sp.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     Text(
-                                        "${fav.channel}${if (fav.addedByName.isNotBlank()) " · ♡ ${fav.addedByName}" else ""}",
+                                        buildString {
+                                            append("${spTracks.size} ${if (spTracks.size == 1) "song" else "songs"}")
+                                            if (sp.createdByName.isNotBlank()) append(" · ${sp.createdByName}")
+                                        },
                                         color = Muted,
                                         fontSize = 11.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                IconButton(onClick = { vm.toggleSharedFavorite(track) }, modifier = Modifier.size(30.dp)) {
-                                    Icon(Icons.Default.Close, "Remove favorite", tint = Muted, modifier = Modifier.size(15.dp))
-                                }
                             }
-                        }
-                        if (state.sharedFavorites.size > 3) {
-                            Text(
-                                if (expandDuoFavs) "Show fewer" else "See all ${state.sharedFavorites.size} favorites",
-                                color = Rose,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.clickable { expandDuoFavs = !expandDuoFavs }.padding(top = 2.dp)
-                            )
+                            if (row.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("Your collection", Modifier.weight(1f), fontSize = 23.sp, fontWeight = FontWeight.SemiBold)
-                TextButton(onClick = { create = true }) { Icon(Icons.Default.Add, null, Modifier.size(18.dp)); Text(" New") }
+
+            item(key = "local_playlists_header") {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(if (state.connection.paired) "On this phone" else "Your playlists", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (state.connection.paired) "Tap a playlist to share its songs with $partnerName" else "Saved locally on this phone",
+                            color = Muted,
+                            fontSize = 11.sp
+                        )
+                    }
+                    TextButton(onClick = { createSharedDefault = false; showCreateDialog = true }) {
+                        Text("+ New", color = Muted, fontSize = 12.sp)
+                    }
+                }
             }
-            Text(
-                if (state.connection.paired) "Our Favorites syncs live · Custom playlists stay on this phone"
-                else "Saved on this phone",
-                color = Muted,
-                fontSize = 12.sp
-            )
-            state.libraryError?.let { ErrorMessage(it) }
+
             if (state.playlists.isEmpty()) {
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(Lavender).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Icon(Icons.Default.LibraryMusic, null, Modifier.size(64.dp), tint = Background)
-                    Text("Start something good.", color = Background, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Your favourites, all in one place.", color = Background.copy(alpha = .7f), fontSize = 13.sp)
-                    Primary("Create playlist", Icons.Default.Add) { create = true }
+                item(key = "local_empty") {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(Panel)
+                            .border(.8.dp, Color.White.copy(alpha = .08f), RoundedCornerShape(22.dp))
+                            .padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Default.LibraryMusic, null, Modifier.size(34.dp), tint = Lavender)
+                        Text("Start a collection", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Save songs from anywhere or import a playlist.", color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center)
+                        OutlinedButton(onClick = { createSharedDefault = state.connection.paired; showCreateDialog = true }, shape = CircleShape) {
+                            Icon(Icons.Default.Add, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Create playlist")
+                        }
+                    }
                 }
-            }
-            state.playlists.chunked(2).forEach { row ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    row.forEach { playlist ->
-                        val accent = listOf(Lavender, Rose, Mint)[state.playlists.indexOf(playlist) % 3]
-                        Column(Modifier.weight(1f).clip(RoundedCornerShape(24.dp)).background(Panel)
-                            .clickable { selectedId = playlist.id }.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            val cover = playlist.tracks.firstOrNull()
-                            if (cover != null) TrackArtwork(cover, Modifier.fillMaxWidth().aspectRatio(1f), cornerRadius = 18.dp)
-                            else Box(Modifier.fillMaxWidth().aspectRatio(1f).background(accent, RoundedCornerShape(18.dp)), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Default.Album, null, tint = Background, modifier = Modifier.size(64.dp))
+            } else {
+                val localRows = state.playlists.chunked(2)
+                itemsIndexed(localRows, key = { rIdx, row -> "loc_row_${row.firstOrNull()?.id}_$rIdx" }) { rowIdx, row ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        row.forEachIndexed { colIdx, playlist ->
+                            val accent = listOf(Lavender, Rose, Mint)[(rowIdx * 2 + colIdx) % 3]
+                            Column(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .background(Panel)
+                                    .border(.8.dp, Color.White.copy(alpha = .07f), RoundedCornerShape(22.dp))
+                                    .clickable { selection = PlaylistSelection(playlist.id, isShared = false) }
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+                                    PlaylistMosaicArtwork(playlist.tracks, Modifier.fillMaxSize(), cornerRadius = 16.dp, accent = accent, tileTargetPx = 190)
+                                    if (playlist.tracks.isNotEmpty()) {
+                                        Box(
+                                            Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(8.dp)
+                                                .size(34.dp)
+                                                .clip(CircleShape)
+                                                .background(Lavender)
+                                                .clickable { vm.play(playlist.tracks.first(), playlist.id); listen() },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Default.PlayArrow, "Play ${playlist.name}", tint = Background, modifier = Modifier.size(20.dp))
+                                        }
+                                    }
+                                }
+                                Text(playlist.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text("${playlist.tracks.size} ${if (playlist.tracks.size == 1) "song" else "songs"}", color = Muted, fontSize = 11.sp)
                             }
-                            Text(playlist.name, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text("${playlist.tracks.size} songs", color = Muted, fontSize = 11.sp)
                         }
-                    }
-                    if (row.size == 1) Spacer(Modifier.weight(1f))
-                }
-            }
-        } else {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { selectedId = null }) { Icon(Icons.Default.ChevronLeft, "Back to playlists", tint = Lavender) }
-                Text("Playlists", Modifier.weight(1f), color = Muted)
-                Box {
-                    IconButton(onClick = { playlistMenu = true }) { Icon(Icons.Default.MoreHoriz, "Playlist options", tint = Lavender) }
-                    DropdownMenu(expanded = playlistMenu, onDismissRequest = { playlistMenu = false }) {
-                        DropdownMenuItem(text = { Text("Rename playlist") }, onClick = { rename = true; playlistMenu = false })
-                        DropdownMenuItem(text = { Text("Delete playlist") }, onClick = { confirmDelete = true; playlistMenu = false })
-                    }
-                }
-            }
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(Lavender.copy(alpha = .14f)).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Icon(Icons.Default.LibraryMusic, null, Modifier.size(64.dp), tint = Lavender)
-                Text(selected.name, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                Text("${selected.tracks.size} saved ${if (selected.tracks.size == 1) "song" else "songs"}", color = Muted, fontSize = 13.sp)
-                if (selected.tracks.isNotEmpty()) Primary("Play all", Icons.Default.PlayArrow) { vm.play(selected.tracks.first(), selected.id); listen() }
-            }
-            state.libraryError?.let { ErrorMessage(it) }
-            OutlinedButton(onClick = search, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) { Icon(Icons.Default.Add, null, Modifier.size(18.dp)); Text(" Find songs to add") }
-            if (selected.tracks.isEmpty()) Text("Search for a song, tap its bookmark, and choose this playlist.", fontSize = 14.sp, color = Muted)
-            selected.tracks.forEach { track ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) { TrackRow(track, track.channel, { vm.play(track, selected.id); listen() }) }
-                    var menu by remember(selected.id, track.videoId) { mutableStateOf(false) }
-                    Box {
-                        IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreHoriz, "Options for ${track.title}", tint = Muted) }
-                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            DropdownMenuItem(text = { Text("Save to another playlist") }, onClick = { vm.requestSave(track); menu = false })
-                            DropdownMenuItem(text = { Text("Remove from this playlist") }, onClick = { vm.removeSaved(selected.id, track.videoId); menu = false })
-                        }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
             }
         }
     }
-    if (create) PlaylistNameDialog("New playlist", "", { create = false }) { name -> vm.createPlaylist(name); create = false }
-    if (rename && selected != null) PlaylistNameDialog("Rename playlist", selected.name, { rename = false }) { name -> vm.renamePlaylist(selected.id, name); rename = false }
-    if (confirmDelete && selected != null) AlertDialog(onDismissRequest = { confirmDelete = false }, title = { Text("Delete ${selected.name}?") }, text = { Text("Songs saved in other playlists will stay there.") }, confirmButton = { TextButton(onClick = { vm.deletePlaylist(selected.id); selectedId = null; confirmDelete = false }) { Text("Delete") } }, dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } })
+
+    if (showCreateDialog) {
+        var name by remember { mutableStateOf("") }
+        var shareChoice by remember(createSharedDefault, state.connection.paired) {
+            mutableStateOf(createSharedDefault && state.connection.paired)
+        }
+        AlertDialog(
+            onDismissRequest = { showCreateDialog = false },
+            containerColor = Panel,
+            title = { Text("New playlist") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        name,
+                        { name = it.take(40) },
+                        label = { Text("Playlist name") },
+                        placeholder = { Text("Our late night mix") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (state.connection.paired) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Background.copy(alpha = .5f))
+                                .clickable { shareChoice = !shareChoice }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Shared playlist", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Both of you can view & add songs", color = Muted, fontSize = 11.sp)
+                            }
+                            Switch(
+                                checked = shareChoice,
+                                onCheckedChange = { shareChoice = it },
+                                colors = SwitchDefaults.colors(checkedThumbColor = Background, checkedTrackColor = Mint)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = name.trim()
+                        showCreateDialog = false
+                        if (shareChoice && state.connection.paired) {
+                            vm.createSharedPlaylist(trimmed) { newId ->
+                                selection = PlaylistSelection(newId, isShared = true)
+                            }
+                        } else {
+                            vm.createPlaylist(trimmed)
+                        }
+                    },
+                    enabled = name.isNotBlank()
+                ) { Text("Create") }
+            },
+            dismissButton = { TextButton(onClick = { showCreateDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (rename && (selectedShared != null || selectedLocal != null)) {
+        val currentName = selectedShared?.name ?: selectedLocal?.name.orEmpty()
+        PlaylistNameDialog("Rename playlist", currentName, { rename = false }) { newName ->
+            if (selectedShared != null) vm.renameSharedPlaylist(selectedShared.playlistId, newName)
+            else if (selectedLocal != null) vm.renamePlaylist(selectedLocal.id, newName)
+            rename = false
+        }
+    }
+
+    if (confirmDelete && (selectedShared != null || selectedLocal != null)) {
+        val currentName = selectedShared?.name ?: selectedLocal?.name.orEmpty()
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            containerColor = Panel,
+            title = { Text("Delete \"$currentName\"?") },
+            text = {
+                Text(
+                    if (selectedShared != null) "This deletes the shared playlist for both of you."
+                    else "Songs saved in other playlists will stay there."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (selectedShared != null) vm.deleteSharedPlaylist(selectedShared.playlistId)
+                    else if (selectedLocal != null) vm.deletePlaylist(selectedLocal.id)
+                    selection = null
+                    confirmDelete = false
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
+        )
+    }
 }
 
 @Composable private fun PlaylistNameDialog(title: String, initialName: String, dismiss: () -> Unit, save: (String) -> Unit) {
@@ -3880,26 +4721,264 @@ private fun Modifier.glass(radius: Int = 20): Modifier = clip(RoundedCornerShape
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun SavePlaylistSheet(state: UiState, vm: TogetherViewModel, track: MusicTrack) {
-    var creating by remember { mutableStateOf(state.playlists.isEmpty()) }
+@Composable private fun SavePlaylistSheet(state: UiState, vm: TogetherViewModel, tracks: List<MusicTrack>) {
+    val isBulk = tracks.size > 1
+    var creating by remember(state.playlists.size, state.sharedPlaylists.size) {
+        mutableStateOf(state.playlists.isEmpty() && (!state.connection.paired || state.sharedPlaylists.isEmpty()))
+    }
     var name by remember { mutableStateOf("") }
+    var createShared by remember(state.connection.paired) { mutableStateOf(state.connection.paired) }
+    val trackIds = remember(tracks) { tracks.mapTo(HashSet()) { it.videoId } }
     ModalBottomSheet(onDismissRequest = vm::dismissSave, containerColor = Panel, contentColor = Color(0xFFF5F3FA), tonalElevation = 0.dp) {
-        Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("Save to playlist", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-            Text(track.title, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                if (isBulk) "Add ${tracks.size} songs to playlist" else "Save to playlist",
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                if (isBulk) "${TrackTextCache.cleanDisplayTitle(tracks.first().title)} and ${tracks.size - 1} more"
+                else TrackTextCache.cleanDisplayTitle(tracks.first().title),
+                color = Muted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                fontSize = 13.sp
+            )
             state.libraryError?.let { ErrorMessage(it) }
-            state.playlists.forEach { playlist ->
-                val saved = playlist.tracks.any { it.videoId == track.videoId }
-                Row(Modifier.fillMaxWidth().glass(16).clickable(enabled = !saved && !state.playlistBusy) { vm.saveTo(playlist.id, track) }.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.LibraryMusic, null, tint = Lavender)
-                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) { Text(playlist.name, fontWeight = FontWeight.Medium); Text(if (saved) "Already saved" else "${playlist.tracks.size} ${if (playlist.tracks.size == 1) "song" else "songs"}", fontSize = 12.sp, color = Muted) }
-                    Icon(if (saved) Icons.Default.Check else Icons.Default.Add, null, tint = Lavender)
+
+            if (state.connection.paired) {
+                Text("Shared with partner (Both phones)", color = Mint, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                state.sharedPlaylists.forEach { sp ->
+                    val spIds = remember(sp.tracks) { sp.tracks.mapTo(HashSet()) { it.videoId } }
+                    val allSaved = trackIds.isNotEmpty() && trackIds.all { it in spIds }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .glass(16)
+                            .border(.8.dp, Mint.copy(alpha = .24f), RoundedCornerShape(16.dp))
+                            .clickable(enabled = !allSaved && !state.playlistBusy) {
+                                vm.saveToSharedPlaylist(sp.playlistId, tracks)
+                            }
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.People, null, tint = Mint)
+                        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                            Text(sp.name, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (allSaved) "Already added" else "${sp.tracks.size} ${if (sp.tracks.size == 1) "song" else "songs"} · Syncs live",
+                                fontSize = 12.sp,
+                                color = Muted
+                            )
+                        }
+                        Icon(if (allSaved) Icons.Default.Check else Icons.Default.Add, null, tint = Mint)
+                    }
                 }
             }
+
+            if (state.playlists.isNotEmpty()) {
+                Text(if (state.connection.paired) "On this phone" else "Your playlists", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                state.playlists.forEach { playlist ->
+                    val localIds = remember(playlist.tracks) { playlist.tracks.mapTo(HashSet()) { it.videoId } }
+                    val allSaved = trackIds.isNotEmpty() && trackIds.all { it in localIds }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .glass(16)
+                            .clickable(enabled = !allSaved && !state.playlistBusy) {
+                                if (isBulk) vm.saveAllToLocalPlaylist(playlist.id, tracks)
+                                else vm.saveTo(playlist.id, tracks.first())
+                            }
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.LibraryMusic, null, tint = Lavender)
+                        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                            Text(playlist.name, fontWeight = FontWeight.Medium)
+                            Text(
+                                if (allSaved) "Already saved" else "${playlist.tracks.size} ${if (playlist.tracks.size == 1) "song" else "songs"}",
+                                fontSize = 12.sp,
+                                color = Muted
+                            )
+                        }
+                        Icon(if (allSaved) Icons.Default.Check else Icons.Default.Add, null, tint = Lavender)
+                    }
+                }
+            }
+
             if (creating) {
-                OutlinedTextField(name, { name = it.take(40) }, label = { Text("New playlist name") }, placeholder = { Text("Our favourites") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
-                Primary(if (state.playlistBusy) "Saving…" else "Create & save", Icons.Default.Add, name.isNotBlank() && !state.playlistBusy) { vm.createPlaylist(name.trim(), track) }
-            } else TextButton(onClick = { creating = true }) { Icon(Icons.Default.Add, null); Text(" Create new playlist") }
+                OutlinedTextField(
+                    name,
+                    { name = it.take(40) },
+                    label = { Text("New playlist name") },
+                    placeholder = { Text("Our favourites") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
+                )
+                if (state.connection.paired) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Background.copy(alpha = .5f))
+                            .clickable { createShared = !createShared }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Make Shared Playlist", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Both users can view, play, and add songs", color = Muted, fontSize = 11.sp)
+                        }
+                        Switch(
+                            checked = createShared,
+                            onCheckedChange = { createShared = it },
+                            colors = SwitchDefaults.colors(checkedThumbColor = Background, checkedTrackColor = Mint)
+                        )
+                    }
+                }
+                Primary(
+                    if (state.playlistBusy) "Saving…" else if (isBulk) "Create & add ${tracks.size} songs" else "Create & save",
+                    Icons.Default.Add,
+                    name.isNotBlank() && !state.playlistBusy
+                ) {
+                    if (createShared && state.connection.paired) {
+                        vm.createSharedPlaylist(name.trim(), tracks)
+                    } else {
+                        vm.createPlaylist(name.trim(), initialTracks = tracks)
+                    }
+                }
+            } else {
+                TextButton(onClick = { creating = true }) {
+                    Icon(Icons.Default.Add, null)
+                    Text(" Create new playlist")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun ImportPlaylistSheet(state: UiState, vm: TogetherViewModel) {
+    var linkOrSongs by remember(state.importPrefillText) { mutableStateOf(state.importPrefillText) }
+    var customName by remember { mutableStateOf("") }
+    var shareWithPartner by remember(state.connection.paired) { mutableStateOf(state.connection.paired) }
+    val partnerName = state.connection.connectedUser?.nickname ?: "partner"
+
+    ModalBottomSheet(
+        onDismissRequest = vm::dismissImportPlaylistSheet,
+        containerColor = Panel,
+        contentColor = Color(0xFFF5F3FA),
+        tonalElevation = 0.dp
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Icon(Icons.Default.Link, null, tint = Mint, modifier = Modifier.size(22.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Import Playlist", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("JioSaavn link, YouTube playlist, or paste songs", color = Muted, fontSize = 12.sp)
+                }
+            }
+
+            OutlinedTextField(
+                value = customName,
+                onValueChange = { customName = it.take(48) },
+                enabled = !state.playlistImporting,
+                label = { Text("Playlist name (optional)") },
+                placeholder = { Text("e.g. my") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            OutlinedTextField(
+                value = linkOrSongs,
+                onValueChange = { linkOrSongs = it },
+                enabled = !state.playlistImporting,
+                label = { Text("Playlist URL or song list") },
+                placeholder = { Text("https://www.saavn.com/s/playlist/...\nor paste song titles, one per line") },
+                minLines = 3,
+                maxLines = 6,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            if (state.connection.paired) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Background.copy(alpha = .5f))
+                        .clickable(enabled = !state.playlistImporting) { shareWithPartner = !shareWithPartner }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Shared with $partnerName", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Both phones see & edit every song", color = Muted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = shareWithPartner,
+                        enabled = !state.playlistImporting,
+                        onCheckedChange = { shareWithPartner = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = Background, checkedTrackColor = Mint)
+                    )
+                }
+            }
+
+            if (state.playlistImporting) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .glass(14)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                        color = Mint,
+                        trackColor = Background
+                    )
+                    Text(
+                        state.playlistImportProgress.ifBlank { "Fetching & matching songs..." },
+                        color = Mint,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            state.playlistImportError?.let { ErrorMessage(it) }
+
+            Primary(
+                text = if (state.playlistImporting) "Importing songs…" else "Import & Add All Songs",
+                icon = Icons.AutoMirrored.Filled.PlaylistAdd,
+                enabled = linkOrSongs.isNotBlank() && !state.playlistImporting
+            ) {
+                vm.importPlaylist(
+                    rawInput = linkOrSongs,
+                    customName = customName,
+                    sharedWithPartner = shareWithPartner
+                )
+            }
         }
     }
 }
@@ -4370,8 +5449,9 @@ private fun avatarLabel(key: String): String = when (key) {
             Spacer(Modifier.width(12.dp))
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            val decodedTitle = remember(track.videoId, track.title) { TrackTextCache.cleanDisplayTitle(track.title) }
             Text(
-                android.text.Html.fromHtml(track.title, 0).toString(),
+                decodedTitle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 fontSize = 14.sp,
@@ -4413,16 +5493,21 @@ private fun avatarLabel(key: String): String = when (key) {
     url: String,
     modifier: Modifier,
     cornerRadius: Dp = 12.dp,
-    fallbackColor: Color = Lavender
+    fallbackColor: Color = Lavender,
+    targetSizePx: Int = 420
 ) {
     val context = LocalContext.current
+    val request = remember(context, url, targetSizePx) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .size(targetSizePx)
+            .crossfade(120)
+            .build()
+    }
     Box(modifier.clip(RoundedCornerShape(cornerRadius)).background(Panel), contentAlignment = Alignment.Center) {
         if (url.isNotBlank()) {
             AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(url)
-                    .crossfade(true)
-                    .build(),
+                model = request,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -4438,21 +5523,30 @@ private fun avatarLabel(key: String): String = when (key) {
     modifier: Modifier,
     cornerRadius: Dp = 10.dp,
     preferHighRes: Boolean = false,
+    targetSizePx: Int = 180,
     onPaletteExtracted: ((PlayerPalette) -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val urls = remember(track.videoId, track.thumbnail, preferHighRes) { track.artworkUrls(preferHighRes) }
     var urlIndex by remember(track.videoId, track.thumbnail, preferHighRes) { mutableIntStateOf(0) }
     val activeUrl = urls.getOrNull(urlIndex)
-    val cropLetterbox = isLetterboxedYouTubeThumb(activeUrl)
+    val cropLetterbox = remember(activeUrl) { isLetterboxedYouTubeThumb(activeUrl) }
+    val decodeSizePx = if (onPaletteExtracted != null) 160 else targetSizePx
+    val request = remember(context, activeUrl, decodeSizePx, onPaletteExtracted != null) {
+        activeUrl?.let { url ->
+            ImageRequest.Builder(context)
+                .data(url)
+                .size(decodeSizePx)
+                .allowHardware(onPaletteExtracted == null)
+                .crossfade(120)
+                .build()
+        }
+    }
     Box(modifier.clip(RoundedCornerShape(cornerRadius)).background(Panel), contentAlignment = Alignment.Center) {
-        if (activeUrl != null) {
+        if (request != null) {
             AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(activeUrl)
-                    .allowHardware(onPaletteExtracted == null)
-                    .crossfade(true)
-                    .build(),
+                model = request,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize().graphicsLayer {
@@ -4467,7 +5561,14 @@ private fun avatarLabel(key: String): String = when (key) {
                 onSuccess = { success ->
                     if (onPaletteExtracted != null) {
                         val bmp = (success.result.drawable as? BitmapDrawable)?.bitmap
-                        if (bmp != null) onPaletteExtracted(extractPlayerPalette(bmp))
+                        if (bmp != null) {
+                            scope.launch(Dispatchers.Default) {
+                                val extracted = extractPlayerPalette(bmp)
+                                withContext(Dispatchers.Main) {
+                                    onPaletteExtracted(extracted)
+                                }
+                            }
+                        }
                     }
                 }
             )
